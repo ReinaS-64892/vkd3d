@@ -1241,10 +1241,10 @@ static void shader_glsl_load_raw_structured(struct vkd3d_glsl_generator *gen, co
     const struct vsir_src_operand *resource_src = &ins->src[ins->src_count - 1];
     unsigned int count, descriptor_id, resource_idx, resource_space, i, stride;
     struct vkd3d_string_buffer *coord, *load;
+    bool is_tgsm = false, is_uav = false;
     uint32_t dst_mask, mask, swizzle;
     const struct vsir_descriptor *d;
     enum vsir_register_type type;
-    bool is_tgsm = false;
     struct vsir_tgsm *t;
     struct glsl_dst dst;
 
@@ -1269,7 +1269,14 @@ static void shader_glsl_load_raw_structured(struct vkd3d_glsl_generator *gen, co
     }
     else
     {
-        if (type != VSIR_REGISTER_RESOURCE)
+        enum vkd3d_shader_descriptor_type descriptor_type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+
+        if (type == VSIR_REGISTER_UAV)
+        {
+            descriptor_type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+            is_uav = true;
+        }
+        else if (type != VSIR_REGISTER_RESOURCE)
         {
             vkd3d_glsl_compiler_error(gen, VKD3D_SHADER_ERROR_GLSL_INTERNAL,
                     "Internal compiler error: Unhandled register type \"%s\" (%#x).\n.",
@@ -1278,8 +1285,7 @@ static void shader_glsl_load_raw_structured(struct vkd3d_glsl_generator *gen, co
         }
 
         resource_idx = resource_src->reg.idx[1].offset;
-        if ((d = vkd3d_shader_find_descriptor(&gen->program->descriptors,
-                VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, descriptor_id)))
+        if ((d = vkd3d_shader_find_descriptor(&gen->program->descriptors, descriptor_type, descriptor_id)))
         {
             resource_space = d->register_space;
             stride = d->structure_stride / 4;
@@ -1287,7 +1293,8 @@ static void shader_glsl_load_raw_structured(struct vkd3d_glsl_generator *gen, co
         else
         {
             vkd3d_glsl_compiler_error(gen, VKD3D_SHADER_ERROR_GLSL_INTERNAL,
-                    "Internal compiler error: Undeclared UAV descriptor %u.", descriptor_id);
+                    "Internal compiler error: Undeclared %s descriptor %u.",
+                    is_uav ? "UAV" : "SRV", descriptor_id);
             resource_space = 0;
             stride = 0;
         }
@@ -1316,6 +1323,12 @@ static void shader_glsl_load_raw_structured(struct vkd3d_glsl_generator *gen, co
         {
             shader_glsl_print_tgsm_name(load, gen, descriptor_id);
             vkd3d_string_buffer_printf(load, "[%s", coord->buffer);
+        }
+        else if (is_uav)
+        {
+            vkd3d_string_buffer_printf(load, "imageLoad(");
+            shader_glsl_print_image_name(load, gen, resource_idx, resource_space);
+            vkd3d_string_buffer_printf(load, ", %s", coord->buffer);
         }
         else
         {
