@@ -13500,6 +13500,12 @@ static bool sm4_generate_vsir_instr_ld(struct hlsl_ctx *ctx,
     if (!(ins = generate_vsir_add_program_instruction(ctx, program,
             &instr->loc, opcode, 1, 2 + multisampled + structured)))
         return false;
+    if ((ins->raw = raw))
+    {
+        ins->resource_type = VKD3D_SHADER_RESOURCE_BUFFER;
+        for (size_t i = 0; i < VKD3D_VEC4_SIZE; ++i)
+            ins->resource_data_type[i] = VSIR_DATA_MIXED;
+    }
 
     if (texel_offset && !sm4_generate_vsir_validate_texel_offset_aoffimmi(texel_offset))
     {
