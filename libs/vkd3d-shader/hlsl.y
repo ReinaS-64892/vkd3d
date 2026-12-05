@@ -7042,6 +7042,11 @@ static const struct method_function uav_methods[] =
     { "InterlockedOr",              add_interlocked_method_call,   "00000000000001" },
     { "InterlockedXor",             add_interlocked_method_call,   "00000000000001" },
 
+    { "Load",                       add_raw_load_method_call,      "00000000000001" },
+    { "Load2",                      add_raw_load_method_call,      "00000000000001" },
+    { "Load3",                      add_raw_load_method_call,      "00000000000001" },
+    { "Load4",                      add_raw_load_method_call,      "00000000000001" },
+
     { "Store",                      add_store_method_call,         "00000000000001" },
     { "Store2",                     add_store_method_call,         "00000000000001" },
     { "Store3",                     add_store_method_call,         "00000000000001" },
