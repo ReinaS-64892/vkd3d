@@ -13490,10 +13490,10 @@ static bool sm4_generate_vsir_instr_ld(struct hlsl_ctx *ctx,
 
     if (structured)
         opcode = VSIR_OP_LD_STRUCTURED;
-    else if (uav)
-        opcode = VSIR_OP_LD_UAV_TYPED;
     else if (raw)
         opcode = VSIR_OP_LD_RAW;
+    else if (uav)
+        opcode = VSIR_OP_LD_UAV_TYPED;
     else
         opcode = multisampled ? VSIR_OP_LD2DMS : VSIR_OP_LD;
 
