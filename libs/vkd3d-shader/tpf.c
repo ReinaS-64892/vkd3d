@@ -765,6 +765,19 @@ static const enum vsir_data_type data_type_table[] =
     /* VKD3D_SM4_DATA_UNUSED */     VSIR_DATA_UNUSED,
 };
 
+static enum vkd3d_sm4_data_type sm4_data_type_table[] =
+{
+    [VSIR_DATA_UNORM]       = VKD3D_SM4_DATA_UNORM,
+    [VSIR_DATA_SNORM]       = VKD3D_SM4_DATA_SNORM,
+    [VSIR_DATA_I32]         = VKD3D_SM4_DATA_INT,
+    [VSIR_DATA_U32]         = VKD3D_SM4_DATA_UINT,
+    [VSIR_DATA_F32]         = VKD3D_SM4_DATA_FLOAT,
+    [VSIR_DATA_MIXED]       = VKD3D_SM4_DATA_MIXED,
+    [VSIR_DATA_F64]         = VKD3D_SM4_DATA_DOUBLE,
+    [VSIR_DATA_CONTINUED]   = VKD3D_SM4_DATA_CONTINUED,
+    [VSIR_DATA_UNUSED]      = VKD3D_SM4_DATA_UNUSED,
+};
+
 static bool shader_is_sm_5_1(const struct vkd3d_shader_sm4_parser *sm4)
 {
     const struct vkd3d_shader_version *version = &sm4->program->shader_version;
@@ -3593,6 +3606,7 @@ struct sm4_instruction_modifier
             int u, v, w;
         } aoffimmi;
         enum vkd3d_sm4_resource_type resource_type;
+        enum vkd3d_sm4_data_type data_type[VKD3D_VEC4_SIZE];
     } u;
 };
 
@@ -3617,6 +3631,10 @@ static uint32_t sm4_encode_instruction_modifier(const struct sm4_instruction_mod
             word |= imod->u.resource_type << VKD3D_SM5_MODIFIER_RESOURCE_TYPE_SHIFT;
             break;
 
+        case VKD3D_SM5_MODIFIER_DATA_TYPE:
+            for (size_t i = 0; i < VKD3D_VEC4_SIZE; ++i)
+                word |= (imod->u.data_type[i] << (4 * i)) << VKD3D_SM5_MODIFIER_DATA_TYPE_SHIFT;
+            break;
         default:
             vkd3d_unreachable();
     }
@@ -3629,7 +3647,7 @@ struct sm4_instruction
     enum vkd3d_sm4_opcode opcode;
     uint32_t extra_bits;
 
-    struct sm4_instruction_modifier modifiers[2];
+    struct sm4_instruction_modifier modifiers[3];
     unsigned int modifier_count;
 
     struct vsir_dst_operand dsts[2];
@@ -4335,6 +4353,7 @@ static void tpf_simple_instruction(struct tpf_compiler *tpf, const struct vsir_i
     const struct vkd3d_sm4_opcode_info *info;
     struct sm4_instruction instr = {0};
     unsigned int dst_count, src_count;
+    bool emit_data_type = false;
 
     info = get_info_from_vsir_opcode(&tpf->lookup, ins->opcode);
     VKD3D_ASSERT(info);
@@ -4394,19 +4413,46 @@ static void tpf_simple_instruction(struct tpf_compiler *tpf, const struct vsir_i
         modifier->u.aoffimmi.w = ins->texel_offset.w;
     }
 
-    if (vkd3d_shader_ver_ge(&tpf->program->shader_version, 5, 0) && ins->resource_type)
+    if (vkd3d_shader_ver_ge(&tpf->program->shader_version, 5, 0))
     {
-        VKD3D_ASSERT(instr.modifier_count < ARRAY_SIZE(instr.modifiers));
-        modifier = &instr.modifiers[instr.modifier_count++];
-        modifier->type = VKD3D_SM5_MODIFIER_RESOURCE_TYPE;
-        if (ins->resource_type != VKD3D_SHADER_RESOURCE_BUFFER)
-            modifier->u.resource_type = sm4_resource_dimension(ins->resource_type);
-        else if (ins->raw)
-            modifier->u.resource_type = VKD3D_SM4_RESOURCE_RAW_BUFFER;
-        else if (ins->structured)
-            modifier->u.resource_type = VKD3D_SM4_RESOURCE_STRUCTURED_BUFFER;
-        else
-            modifier->u.resource_type = VKD3D_SM4_RESOURCE_BUFFER;
+        if (ins->resource_type)
+        {
+            VKD3D_ASSERT(instr.modifier_count < ARRAY_SIZE(instr.modifiers));
+            modifier = &instr.modifiers[instr.modifier_count++];
+            modifier->type = VKD3D_SM5_MODIFIER_RESOURCE_TYPE;
+            if (ins->resource_type != VKD3D_SHADER_RESOURCE_BUFFER)
+                modifier->u.resource_type = sm4_resource_dimension(ins->resource_type);
+            else if (ins->raw)
+                modifier->u.resource_type = VKD3D_SM4_RESOURCE_RAW_BUFFER;
+            else if (ins->structured)
+                modifier->u.resource_type = VKD3D_SM4_RESOURCE_STRUCTURED_BUFFER;
+            else
+                modifier->u.resource_type = VKD3D_SM4_RESOURCE_BUFFER;
+        }
+
+        for (size_t i = 0; i < VKD3D_VEC4_SIZE; ++i)
+            emit_data_type |= ins->resource_data_type[i] != VSIR_DATA_F32;
+
+        if (emit_data_type)
+        {
+            enum vkd3d_sm4_data_type data_type;
+
+            VKD3D_ASSERT(instr.modifier_count < ARRAY_SIZE(instr.modifiers));
+            modifier = &instr.modifiers[instr.modifier_count++];
+            modifier->type = VKD3D_SM5_MODIFIER_DATA_TYPE;
+            for (size_t i = 0; i < VKD3D_VEC4_SIZE; ++i)
+            {
+                if (ins->resource_data_type[i] < ARRAY_SIZE(sm4_data_type_table))
+                    data_type = sm4_data_type_table[ins->resource_data_type[i]];
+                else
+                    data_type = 0;
+                if (!(modifier->u.data_type[i] = data_type))
+                    tpf_compiler_error(tpf, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                            "Unhandled resource data type \"%s\" (%#x).",
+                            vsir_data_type_get_name(ins->resource_data_type[i], "<unknown>"),
+                            ins->resource_data_type[i]);
+            }
+        }
     }
 
     if (info->is_conditional_op)
