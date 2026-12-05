@@ -3592,6 +3592,7 @@ struct sm4_instruction_modifier
         {
             int u, v, w;
         } aoffimmi;
+        enum vkd3d_sm4_resource_type resource_type;
     } u;
 };
 
@@ -3612,6 +3613,10 @@ static uint32_t sm4_encode_instruction_modifier(const struct sm4_instruction_mod
             word |= ((uint32_t)imod->u.aoffimmi.w & 0xf) << VKD3D_SM4_AOFFIMMI_W_SHIFT;
             break;
 
+        case VKD3D_SM5_MODIFIER_RESOURCE_TYPE:
+            word |= imod->u.resource_type << VKD3D_SM5_MODIFIER_RESOURCE_TYPE_SHIFT;
+            break;
+
         default:
             vkd3d_unreachable();
     }
@@ -3624,7 +3629,7 @@ struct sm4_instruction
     enum vkd3d_sm4_opcode opcode;
     uint32_t extra_bits;
 
-    struct sm4_instruction_modifier modifiers[1];
+    struct sm4_instruction_modifier modifiers[2];
     unsigned int modifier_count;
 
     struct vsir_dst_operand dsts[2];
@@ -4387,6 +4392,21 @@ static void tpf_simple_instruction(struct tpf_compiler *tpf, const struct vsir_i
         modifier->u.aoffimmi.u = ins->texel_offset.u;
         modifier->u.aoffimmi.v = ins->texel_offset.v;
         modifier->u.aoffimmi.w = ins->texel_offset.w;
+    }
+
+    if (vkd3d_shader_ver_ge(&tpf->program->shader_version, 5, 0) && ins->resource_type)
+    {
+        VKD3D_ASSERT(instr.modifier_count < ARRAY_SIZE(instr.modifiers));
+        modifier = &instr.modifiers[instr.modifier_count++];
+        modifier->type = VKD3D_SM5_MODIFIER_RESOURCE_TYPE;
+        if (ins->resource_type != VKD3D_SHADER_RESOURCE_BUFFER)
+            modifier->u.resource_type = sm4_resource_dimension(ins->resource_type);
+        else if (ins->raw)
+            modifier->u.resource_type = VKD3D_SM4_RESOURCE_RAW_BUFFER;
+        else if (ins->structured)
+            modifier->u.resource_type = VKD3D_SM4_RESOURCE_STRUCTURED_BUFFER;
+        else
+            modifier->u.resource_type = VKD3D_SM4_RESOURCE_BUFFER;
     }
 
     if (info->is_conditional_op)
