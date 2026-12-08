@@ -741,6 +741,11 @@ static inline bool is_geometry_shader_supported(ID3D12Device *device)
     return true;
 }
 
+static inline bool is_min_lod_clamp_supported(ID3D12Device *device)
+{
+    return true;
+}
+
 static inline bool are_float_controls_supported(ID3D12Device *device)
 {
     return true;
@@ -1164,6 +1169,38 @@ static inline bool is_geometry_shader_supported(ID3D12Device *device)
     vkGetPhysicalDeviceFeatures(vkd3d_get_vk_physical_device(device), &features);
 
     return features.geometryShader;
+}
+
+static inline bool is_min_lod_clamp_supported(ID3D12Device *device)
+{
+    VkPhysicalDevice vk_physical_device = vkd3d_get_vk_physical_device(device);
+    VkPhysicalDeviceImageViewMinLodFeaturesEXT image_view_min_lod_features;
+    PFN_vkGetPhysicalDeviceFeatures2 pfn_vkGetPhysicalDeviceFeatures2;
+    VkPhysicalDeviceProperties properties;
+    VkPhysicalDeviceFeatures2 features;
+    VkInstance vk_instance;
+
+    if (!check_device_extension(vk_physical_device, VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME))
+        return false;
+
+    vkGetPhysicalDeviceProperties(vk_physical_device, &properties);
+    vk_instance = vkd3d_instance_get_vk_instance(vkd3d_instance_from_device(device));
+    if (properties.apiVersion >= VK_API_VERSION_1_1)
+        pfn_vkGetPhysicalDeviceFeatures2
+            = (void *)vkGetInstanceProcAddr(vk_instance, "vkGetPhysicalDeviceFeatures2");
+    else
+        pfn_vkGetPhysicalDeviceFeatures2
+            = (void *)vkGetInstanceProcAddr(vk_instance, "vkGetPhysicalDeviceFeatures2KHR");
+
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &image_view_min_lod_features;
+
+    image_view_min_lod_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+    image_view_min_lod_features.pNext = NULL;
+
+    pfn_vkGetPhysicalDeviceFeatures2(vk_physical_device, &features);
+
+    return image_view_min_lod_features.minLod;
 }
 
 static inline bool are_float_controls_supported(ID3D12Device *device)
