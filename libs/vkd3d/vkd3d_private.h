@@ -142,6 +142,7 @@ struct vkd3d_vulkan_info
     bool EXT_depth_range_unrestricted;
     bool EXT_descriptor_indexing;
     bool EXT_fragment_shader_interlock;
+    bool EXT_image_view_min_lod;
     bool EXT_mutable_descriptor_type;
     bool EXT_robustness2;
     bool EXT_sampler_filter_minmax;
@@ -638,6 +639,7 @@ struct vkd3d_texture_view_desc
     VkComponentMapping components;
     bool allowed_swizzle;
     VkImageUsageFlags usage;
+    float min_lod_clamp;
 };
 
 struct vkd3d_desc_header

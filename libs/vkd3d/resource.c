@@ -3068,6 +3068,8 @@ static bool init_default_texture_view_desc(struct vkd3d_texture_view_desc *desc,
     desc->components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
     desc->allowed_swizzle = false;
     desc->usage = 0;
+    desc->min_lod_clamp = 0.0f;
+
     return true;
 }
 
@@ -3109,6 +3111,7 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     const struct vkd3d_format *format = desc->format;
+    VkImageViewMinLodCreateInfoEXT min_lod_desc;
     VkImageViewUsageCreateInfoKHR usage_desc;
     struct VkImageViewCreateInfo view_desc;
     VkImageView vk_view = VK_NULL_HANDLE;
@@ -3135,6 +3138,21 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, uint32_t magic, VkIm
         usage_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
         usage_desc.pNext = NULL;
         usage_desc.usage = desc->usage;
+
+        if (desc->min_lod_clamp)
+        {
+            if (device->vk_info.EXT_image_view_min_lod)
+            {
+                min_lod_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+                min_lod_desc.pNext = NULL;
+                min_lod_desc.minLod = desc->min_lod_clamp;
+                vk_prepend_struct(&view_desc, &min_lod_desc);
+            }
+            else
+            {
+                FIXME("Minimum LOD clamping is not supported by the device.\n");
+            }
+        }
 
         if ((vr = VK_CALL(vkCreateImageView(device->vk_device, &view_desc, NULL, &vk_view))) < 0)
         {
@@ -3287,6 +3305,7 @@ static void vkd3d_create_null_srv(struct d3d12_desc *descriptor,
     vkd3d_desc.components.a = VK_COMPONENT_SWIZZLE_ZERO;
     vkd3d_desc.allowed_swizzle = true;
     vkd3d_desc.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    vkd3d_desc.min_lod_clamp = 0.0f;
 
     vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_SRV, vk_image, &vkd3d_desc, &descriptor->s.u.view);
 }
@@ -3377,6 +3396,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_1D;
                 vkd3d_desc.miplevel_idx = desc->u.Texture1D.MostDetailedMip;
                 vkd3d_desc.miplevel_count = desc->u.Texture1D.MipLevels;
+                vkd3d_desc.min_lod_clamp = desc->u.Texture1D.ResourceMinLODClamp;
                 break;
             case D3D12_SRV_DIMENSION_TEXTURE2D:
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -3385,8 +3405,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 if (desc->u.Texture2D.PlaneSlice)
                     vkd3d_desc.vk_image_aspect = vk_image_aspect_flags_from_d3d12_plane_slice(resource->format,
                             desc->u.Texture2D.PlaneSlice);
-                if (desc->u.Texture2D.ResourceMinLODClamp)
-                    FIXME("Unhandled min LOD clamp %.8e.\n", desc->u.Texture2D.ResourceMinLODClamp);
+                vkd3d_desc.min_lod_clamp = desc->u.Texture2D.ResourceMinLODClamp;
                 break;
             case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -3397,8 +3416,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 if (desc->u.Texture2DArray.PlaneSlice)
                     vkd3d_desc.vk_image_aspect = vk_image_aspect_flags_from_d3d12_plane_slice(resource->format,
                             desc->u.Texture2DArray.PlaneSlice);
-                if (desc->u.Texture2DArray.ResourceMinLODClamp)
-                    FIXME("Unhandled min LOD clamp %.8e.\n", desc->u.Texture2DArray.ResourceMinLODClamp);
+                vkd3d_desc.min_lod_clamp = desc->u.Texture2DArray.ResourceMinLODClamp;
                 vkd3d_texture_view_desc_normalise(&vkd3d_desc, &resource->desc);
                 break;
             case D3D12_SRV_DIMENSION_TEXTURE2DMS:
@@ -3414,16 +3432,14 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_3D;
                 vkd3d_desc.miplevel_idx = desc->u.Texture3D.MostDetailedMip;
                 vkd3d_desc.miplevel_count = desc->u.Texture3D.MipLevels;
-                if (desc->u.Texture3D.ResourceMinLODClamp)
-                    FIXME("Unhandled min LOD clamp %.8e.\n", desc->u.Texture2D.ResourceMinLODClamp);
+                vkd3d_desc.min_lod_clamp = desc->u.Texture3D.ResourceMinLODClamp;
                 break;
             case D3D12_SRV_DIMENSION_TEXTURECUBE:
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
                 vkd3d_desc.miplevel_idx = desc->u.TextureCube.MostDetailedMip;
                 vkd3d_desc.miplevel_count = desc->u.TextureCube.MipLevels;
                 vkd3d_desc.layer_count = 6;
-                if (desc->u.TextureCube.ResourceMinLODClamp)
-                    FIXME("Unhandled min LOD clamp %.8e.\n", desc->u.TextureCube.ResourceMinLODClamp);
+                vkd3d_desc.min_lod_clamp = desc->u.TextureCube.ResourceMinLODClamp;
                 break;
             case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
                 vkd3d_desc.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
@@ -3433,8 +3449,7 @@ void d3d12_desc_create_srv(struct d3d12_desc *descriptor,
                 vkd3d_desc.layer_count = desc->u.TextureCubeArray.NumCubes;
                 if (vkd3d_desc.layer_count != UINT_MAX)
                     vkd3d_desc.layer_count *= 6;
-                if (desc->u.TextureCubeArray.ResourceMinLODClamp)
-                    FIXME("Unhandled min LOD clamp %.8e.\n", desc->u.TextureCubeArray.ResourceMinLODClamp);
+                vkd3d_desc.min_lod_clamp = desc->u.TextureCubeArray.ResourceMinLODClamp;
                 vkd3d_texture_view_desc_normalise(&vkd3d_desc, &resource->desc);
                 break;
             default:
@@ -3515,6 +3530,7 @@ static void vkd3d_create_null_uav(struct d3d12_desc *descriptor,
     vkd3d_desc.components.a = VK_COMPONENT_SWIZZLE_A;
     vkd3d_desc.allowed_swizzle = false;
     vkd3d_desc.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    vkd3d_desc.min_lod_clamp = 0.0f;
 
     vkd3d_create_texture_view(device, VKD3D_DESCRIPTOR_MAGIC_UAV, vk_image, &vkd3d_desc, &descriptor->s.u.view);
 }

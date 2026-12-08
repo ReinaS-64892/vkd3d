@@ -436,10 +436,10 @@ min-lod-clamp 0.5
 
 [test]
 draw quad
-todo(d3d12) probe (200, 200) f32(150.0, 89.0, 0.0, 10.0)
-todo(d3d12) probe (400, 200) f32(156.0, 92.0, 0.0, 10.0)
-todo(d3d12) probe (200, 400) f32(67.0, 56.0, 0.0, 10.0)
-todo(d3d12) probe (400, 400) f32(73.0, 59.0, 0.0, 10.0)
+probe (200, 200) f32(150.0, 89.0, 0.0, 10.0)
+probe (400, 200) f32(156.0, 92.0, 0.0, 10.0)
+probe (200, 400) f32(67.0, 56.0, 0.0, 10.0)
+probe (400, 400) f32(73.0, 59.0, 0.0, 10.0)
 
 [srv-0]
 size (2d, 4, 4)
@@ -458,10 +458,10 @@ min-lod-clamp 1.5
 
 [test]
 draw quad
-todo(d3d12) probe (200, 200) f32(0.0, 89.0, 55.0, 10.0)
-todo(d3d12) probe (400, 200) f32(0.0, 92.0, 55.0, 10.0)
-todo(d3d12) probe (200, 400) f32(0.0, 56.0, 55.0, 10.0)
-todo(d3d12) probe (400, 400) f32(0.0, 59.0, 55.0, 10.0)
+probe (200, 200) f32(0.0, 89.0, 55.0, 10.0)
+probe (400, 200) f32(0.0, 92.0, 55.0, 10.0)
+probe (200, 400) f32(0.0, 56.0, 55.0, 10.0)
+probe (400, 400) f32(0.0, 59.0, 55.0, 10.0)
 
 % When both a texture min LOD clamp and a sample call clamp argument are
 % present, the maximum is taken (i.e., both requirements have to be satisfied).
