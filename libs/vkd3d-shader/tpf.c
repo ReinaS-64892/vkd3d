@@ -2171,7 +2171,7 @@ static enum vsir_data_type map_data_type(char t)
     }
 }
 
-static bool shader_sm4_read_reg_idx(struct vkd3d_shader_sm4_parser *tpf, const uint32_t **ptr,
+static bool tpf_read_register_index(struct vkd3d_shader_sm4_parser *tpf, const uint32_t **ptr,
         const uint32_t *end, uint32_t addressing, struct vsir_register_index *reg_idx)
 {
     if (addressing & VKD3D_SM4_ADDRESSING_RELATIVE)
@@ -2180,7 +2180,8 @@ static bool shader_sm4_read_reg_idx(struct vkd3d_shader_sm4_parser *tpf, const u
 
         if (!(reg_idx->rel_addr = rel_addr))
         {
-            ERR("Failed to get src param for relative addressing.\n");
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_OUT_OF_MEMORY,
+                    "Out of memory while reading a register index.");
             return false;
         }
 
@@ -2188,7 +2189,8 @@ static bool shader_sm4_read_reg_idx(struct vkd3d_shader_sm4_parser *tpf, const u
         {
             if (*ptr >= end)
             {
-                WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+                vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                        "Reached the end of the input stream while reading a register index.");
                 return false;
             }
 
@@ -2205,7 +2207,8 @@ static bool shader_sm4_read_reg_idx(struct vkd3d_shader_sm4_parser *tpf, const u
     {
         if (*ptr >= end)
         {
-            WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                    "Reached the end of the input stream while reading a register index.");
             return false;
         }
 
@@ -2325,31 +2328,22 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
     if (order >= 1)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK0) >> VKD3D_SM4_ADDRESSING_SHIFT0;
-        if (!(shader_sm4_read_reg_idx(priv, ptr, end, addressing, &param->idx[0])))
-        {
-            ERR("Failed to read register index.\n");
+        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[0])))
             return false;
-        }
     }
 
     if (order >= 2)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK1) >> VKD3D_SM4_ADDRESSING_SHIFT1;
-        if (!(shader_sm4_read_reg_idx(priv, ptr, end, addressing, &param->idx[1])))
-        {
-            ERR("Failed to read register index.\n");
+        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[1])))
             return false;
-        }
     }
 
     if (order >= 3)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK2) >> VKD3D_SM4_ADDRESSING_SHIFT2;
-        if (!(shader_sm4_read_reg_idx(priv, ptr, end, addressing, &param->idx[2])))
-        {
-            ERR("Failed to read register index.\n");
+        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[2])))
             return false;
-        }
     }
 
     if (order > 3)
