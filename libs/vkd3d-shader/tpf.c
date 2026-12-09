@@ -795,10 +795,15 @@ static bool shader_sm4_read_register_space(struct vkd3d_shader_sm4_parser *priv,
     return true;
 }
 
-static void shader_sm4_read_conditional_op(struct vsir_instruction *ins, uint32_t opcode,
+static void tpf_read_conditional_op(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
-    tpf_read_src_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_U32, &ins->src[0]);
+    if (!tpf_read_src_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_U32, &ins->src[0]))
+    {
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     ins->flags = (opcode_token & VKD3D_SM4_CONDITIONAL_NZ) ?
             VKD3D_SHADER_CONDITIONAL_OP_NZ : VKD3D_SHADER_CONDITIONAL_OP_Z;
 }
@@ -1608,18 +1613,18 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_AND,                              VSIR_OP_AND,                              "u",    "uu"},
         {VKD3D_SM4_OP_BREAK,                            VSIR_OP_BREAK,                            "",     ""},
         {VKD3D_SM4_OP_BREAKC,                           VSIR_OP_BREAKP,                           "",     "u",
-                shader_sm4_read_conditional_op, true},
+                tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_CASE,                             VSIR_OP_CASE,                             "",     "u",
                 shader_sm4_read_case_condition},
         {VKD3D_SM4_OP_CONTINUE,                         VSIR_OP_CONTINUE,                         "",     ""},
         {VKD3D_SM4_OP_CONTINUEC,                        VSIR_OP_CONTINUEP,                        "",     "u",
-                shader_sm4_read_conditional_op, true},
+                tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_CUT,                              VSIR_OP_CUT,                              "",     ""},
         {VKD3D_SM4_OP_DEFAULT,                          VSIR_OP_DEFAULT,                          "",     ""},
         {VKD3D_SM4_OP_DERIV_RTX,                        VSIR_OP_DSX,                              "f",    "f"},
         {VKD3D_SM4_OP_DERIV_RTY,                        VSIR_OP_DSY,                              "f",    "f"},
         {VKD3D_SM4_OP_DISCARD,                          VSIR_OP_DISCARD,                          "",     "u",
-                shader_sm4_read_conditional_op, true},
+                tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_DIV,                              VSIR_OP_DIV,                              "f",    "ff"},
         {VKD3D_SM4_OP_DP2,                              VSIR_OP_DP2,                              "f",    "ff"},
         {VKD3D_SM4_OP_DP3,                              VSIR_OP_DP3,                              "f",    "ff"},
@@ -1637,7 +1642,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_GE,                               VSIR_OP_GEO,                              "u",    "ff"},
         {VKD3D_SM4_OP_IADD,                             VSIR_OP_IADD,                             "i",    "ii"},
         {VKD3D_SM4_OP_IF,                               VSIR_OP_IF,                               "",     "u",
-                shader_sm4_read_conditional_op, true},
+                tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_IEQ,                              VSIR_OP_IEQ,                              "u",    "ii"},
         {VKD3D_SM4_OP_IGE,                              VSIR_OP_IGE,                              "u",    "ii"},
         {VKD3D_SM4_OP_ILT,                              VSIR_OP_ILT,                              "u",    "ii"},
@@ -1671,7 +1676,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_RESINFO,                          VSIR_OP_RESINFO,                          "f",    "i*"},
         {VKD3D_SM4_OP_RET,                              VSIR_OP_RET,                              "",     ""},
         {VKD3D_SM4_OP_RETC,                             VSIR_OP_RETP,                             "",     "u",
-                shader_sm4_read_conditional_op, true},
+                tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_ROUND_NE,                         VSIR_OP_ROUND_NE,                         "f",    "f"},
         {VKD3D_SM4_OP_ROUND_NI,                         VSIR_OP_ROUND_NI,                         "f",    "f"},
         {VKD3D_SM4_OP_ROUND_PI,                         VSIR_OP_ROUND_PI,                         "f",    "f"},
