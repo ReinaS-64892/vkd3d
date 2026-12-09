@@ -967,7 +967,7 @@ static void tpf_read_dcl_constant_buffer(struct vsir_instruction *ins, uint32_t 
     ins->declaration.cb.size *= VKD3D_VEC4_SIZE * sizeof(float);
 }
 
-static void shader_sm4_read_dcl_sampler(struct vsir_instruction *ins, uint32_t opcode, uint32_t opcode_token,
+static void tpf_read_dcl_sampler(struct vsir_instruction *ins, uint32_t opcode, uint32_t opcode_token,
         const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
     const uint32_t *end = &tokens[token_count];
@@ -975,7 +975,13 @@ static void shader_sm4_read_dcl_sampler(struct vsir_instruction *ins, uint32_t o
     ins->flags = (opcode_token & VKD3D_SM4_SAMPLER_MODE_MASK) >> VKD3D_SM4_SAMPLER_MODE_SHIFT;
     if (ins->flags & ~VKD3D_SM4_SAMPLER_COMPARISON)
         FIXME("Unhandled sampler mode %#x.\n", ins->flags);
-    tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_UNUSED, &ins->declaration.sampler.src);
+
+    if (!tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_UNUSED, &ins->declaration.sampler.src))
+    {
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     shader_sm4_set_descriptor_register_range(tpf, &ins->declaration.sampler.src.reg, &ins->declaration.sampler.range);
     shader_sm4_read_register_space(tpf, &tokens, end, &ins->declaration.sampler.range.space);
 }
@@ -1715,7 +1721,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_DCL_CONSTANT_BUFFER,              VSIR_OP_DCL_CONSTANT_BUFFER,              "",     "",
                 tpf_read_dcl_constant_buffer},
         {VKD3D_SM4_OP_DCL_SAMPLER,                      VSIR_OP_DCL_SAMPLER,                      "",     "",
-                shader_sm4_read_dcl_sampler},
+                tpf_read_dcl_sampler},
         {VKD3D_SM4_OP_DCL_INDEX_RANGE,                  VSIR_OP_DCL_INDEX_RANGE,                  "",     "",
                 shader_sm4_read_dcl_index_range},
         {VKD3D_SM4_OP_DCL_OUTPUT_TOPOLOGY,              VSIR_OP_DCL_OUTPUT_TOPOLOGY,              "",     "",
