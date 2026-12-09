@@ -808,10 +808,15 @@ static void tpf_read_conditional_op(struct vsir_instruction *ins, uint32_t opcod
             VKD3D_SHADER_CONDITIONAL_OP_NZ : VKD3D_SHADER_CONDITIONAL_OP_Z;
 }
 
-static void shader_sm4_read_case_condition(struct vsir_instruction *ins, uint32_t opcode,
+static void tpf_read_case_condition(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
-    tpf_read_src_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_U32, &ins->src[0]);
+    if (!tpf_read_src_operand(tpf, &tokens, &tokens[token_count], VSIR_DATA_U32, &ins->src[0]))
+    {
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     if (ins->src[0].reg.type != VSIR_REGISTER_IMMCONST)
         vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_INVALID_CASE_VALUE,
                 "Switch case value is not a 32-bit immediate constant register.");
@@ -1615,7 +1620,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_BREAKC,                           VSIR_OP_BREAKP,                           "",     "u",
                 tpf_read_conditional_op, true},
         {VKD3D_SM4_OP_CASE,                             VSIR_OP_CASE,                             "",     "u",
-                shader_sm4_read_case_condition},
+                tpf_read_case_condition},
         {VKD3D_SM4_OP_CONTINUE,                         VSIR_OP_CONTINUE,                         "",     ""},
         {VKD3D_SM4_OP_CONTINUEC,                        VSIR_OP_CONTINUEP,                        "",     "u",
                 tpf_read_conditional_op, true},
