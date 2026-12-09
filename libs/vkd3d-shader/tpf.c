@@ -2224,7 +2224,8 @@ static bool tpf_read_register_index(struct vkd3d_shader_sm4_parser *tpf, const u
             reg_idx->offset = 0;
         }
 
-        tpf_read_src_operand(tpf, ptr, end, VSIR_DATA_I32, rel_addr);
+        if (!tpf_read_src_operand(tpf, ptr, end, VSIR_DATA_I32, rel_addr))
+            return false;
     }
     else
     {
