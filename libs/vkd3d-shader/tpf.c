@@ -2219,7 +2219,7 @@ static bool tpf_read_register_index(struct vkd3d_shader_sm4_parser *tpf, const u
     return true;
 }
 
-static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const uint32_t **ptr, const uint32_t *end,
+static bool tpf_read_operand(struct vkd3d_shader_sm4_parser *tpf, const uint32_t **ptr, const uint32_t *end,
         enum vsir_data_type data_type, struct vsir_operand *param, enum vkd3d_shader_src_modifier *modifier)
 {
     const struct vkd3d_sm4_register_type_info *register_type_info;
@@ -2233,16 +2233,17 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
 
     if (*ptr >= end)
     {
-        WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                "Reached the end of the input stream while reading an operand.");
         return false;
     }
     token = *(*ptr)++;
 
     register_type = (token & VKD3D_SM4_REGISTER_TYPE_MASK) >> VKD3D_SM4_REGISTER_TYPE_SHIFT;
-    register_type_info = get_info_from_sm4_register_type(&priv->lookup, register_type);
-    if (!register_type_info)
+    if (!(register_type_info = get_info_from_sm4_register_type(&tpf->lookup, register_type)))
     {
-        FIXME("Unhandled register type %#x.\n", register_type);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                "Encountered unhandled register type %#x while reading an operand.", register_type);
         vsir_register_type = VSIR_REGISTER_TEMP;
     }
     else
@@ -2261,14 +2262,16 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
     {
         if (*ptr >= end)
         {
-            WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                    "Reached the end of the input stream while reading an operand.");
             return false;
         }
         extended = *(*ptr)++;
 
         if (extended & VKD3D_SM4_EXTENDED_OPERAND)
         {
-            FIXME("Skipping second-order extended operand.\n");
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                    "Encountered a second-order extended operand.");
             *ptr += *ptr < end;
         }
 
@@ -2294,7 +2297,8 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
                     break;
 
                 default:
-                    FIXME("Unhandled register modifier %#x.\n", m);
+                    vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                            "Encountered unhandled modifier %#x while reading an operand.", m);
                     break;
             }
 
@@ -2302,7 +2306,8 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
             if (precision >= ARRAY_SIZE(register_precision_table)
                     || register_precision_table[precision] == VKD3D_SHADER_REGISTER_PRECISION_INVALID)
             {
-                FIXME("Unhandled register precision %#x.\n", precision);
+                vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                        "Encountered unhandled precision specifier %#x while reading an operand.", precision);
                 param->precision = VKD3D_SHADER_REGISTER_PRECISION_INVALID;
             }
             else
@@ -2317,38 +2322,41 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
                     | VKD3D_SM4_REGISTER_PRECISION_MASK | VKD3D_SM4_REGISTER_NON_UNIFORM_MASK
                     | VKD3D_SM4_EXTENDED_OPERAND);
             if (extended)
-                FIXME("Skipping unhandled extended operand bits 0x%08x.\n", extended);
+                vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                        "Encountered unhandled extended operand bits 0x%08x.", extended);
         }
         else if (type)
         {
-            FIXME("Skipping unhandled extended operand token 0x%08x (type %#x).\n", extended, type);
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                    "Encountered unhandled extended operand token 0x%08x (type %#x).", extended, type);
         }
     }
 
     if (order >= 1)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK0) >> VKD3D_SM4_ADDRESSING_SHIFT0;
-        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[0])))
+        if (!(tpf_read_register_index(tpf, ptr, end, addressing, &param->idx[0])))
             return false;
     }
 
     if (order >= 2)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK1) >> VKD3D_SM4_ADDRESSING_SHIFT1;
-        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[1])))
+        if (!(tpf_read_register_index(tpf, ptr, end, addressing, &param->idx[1])))
             return false;
     }
 
     if (order >= 3)
     {
         addressing = (token & VKD3D_SM4_ADDRESSING_MASK2) >> VKD3D_SM4_ADDRESSING_SHIFT2;
-        if (!(tpf_read_register_index(priv, ptr, end, addressing, &param->idx[2])))
+        if (!(tpf_read_register_index(tpf, ptr, end, addressing, &param->idx[2])))
             return false;
     }
 
     if (order > 3)
     {
-        WARN("Unhandled order %u.\n", order);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_INTERNAL,
+                "Got invalid operand order %#x.", order);
         return false;
     }
 
@@ -2365,7 +2373,8 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
                 u32_count = 1 + (register_type == VKD3D_SM4_RT_IMMCONST64);
                 if (end - *ptr < u32_count)
                 {
-                    WARN("Invalid ptr %p, end %p.\n", *ptr, end);
+                    vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                            "Reached the end of the input stream while reading a scalar immediate constant.");
                     return false;
                 }
                 memcpy(param->u.immconst_u32, *ptr, u32_count * sizeof(uint32_t));
@@ -2375,7 +2384,8 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
             case VSIR_DIMENSION_VEC4:
                 if (end - *ptr < VKD3D_VEC4_SIZE)
                 {
-                    WARN("Invalid ptr %p, end %p.\n", *ptr, end);
+                    vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                            "Reached the end of the input stream while reading a vector immediate constant.");
                     return false;
                 }
                 memcpy(param->u.immconst_u32, *ptr, VKD3D_VEC4_SIZE * sizeof(uint32_t));
@@ -2383,25 +2393,30 @@ static bool shader_sm4_read_param(struct vkd3d_shader_sm4_parser *priv, const ui
                 break;
 
             default:
-                FIXME("Unhandled dimension %#x.\n", param->dimension);
+                vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                        "Encountered unhandled dimension %#x while reading an immediate constant.", param->dimension);
                 break;
         }
     }
     else if (register_type == VKD3D_SM4_RT_IMMCONSTBUFFER)
     {
         if (param->idx_count != 1)
-            vkd3d_shader_parser_error(&priv->p, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_INDEX_COUNT,
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_INDEX_COUNT,
                     "Invalid index count %u for immediate const buffer register; expected count 1.", param->idx_count);
     }
-    else if (!shader_is_sm_5_1(priv) && vsir_operand_is_descriptor(param))
+    else if (!shader_is_sm_5_1(tpf) && vsir_operand_is_descriptor(param))
     {
         /* SM5.1 places a symbol identifier in idx[0] and moves
          * other values up one slot. Normalize to SM5.1. */
         param->idx[2] = param->idx[1];
         param->idx[1] = param->idx[0];
-        if (param->idx[1].rel_addr && !(param->idx[1].rel_addr = vsir_program_clone_src_operands(priv->program,
+        if (param->idx[1].rel_addr && !(param->idx[1].rel_addr = vsir_program_clone_src_operands(tpf->program,
                 param->idx[1].rel_addr, 1)))
+        {
+            vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_OUT_OF_MEMORY,
+                    "Out of memory while reading an operand.");
             return false;
+        }
         ++param->idx_count;
     }
 
@@ -2536,11 +2551,8 @@ static bool tpf_read_src_operand(struct vkd3d_shader_sm4_parser *tpf, const uint
     }
     token = **ptr;
 
-    if (!shader_sm4_read_param(tpf, ptr, end, data_type, &src->reg, &src->modifiers))
-    {
-        ERR("Failed to read parameter.\n");
+    if (!tpf_read_operand(tpf, ptr, end, data_type, &src->reg, &src->modifiers))
         return false;
-    }
 
     switch ((dimension = (token & VKD3D_SM4_DIMENSION_MASK) >> VKD3D_SM4_DIMENSION_SHIFT))
     {
@@ -2618,11 +2630,8 @@ static bool tpf_read_dst_operand(struct vkd3d_shader_sm4_parser *tpf, const uint
     }
     token = **ptr;
 
-    if (!shader_sm4_read_param(tpf, ptr, end, data_type, &dst->reg, &modifier))
-    {
-        ERR("Failed to read parameter.\n");
+    if (!tpf_read_operand(tpf, ptr, end, data_type, &dst->reg, &modifier))
         return false;
-    }
 
     if (modifier != VKD3DSPSM_NONE)
     {
