@@ -934,12 +934,17 @@ static void shader_sm4_read_dcl_resource(struct vsir_instruction *ins, uint32_t 
     shader_sm4_read_register_space(tpf, &tokens, end, &semantic->resource.range.space);
 }
 
-static void shader_sm4_read_dcl_constant_buffer(struct vsir_instruction *ins, uint32_t opcode,
+static void tpf_read_dcl_constant_buffer(struct vsir_instruction *ins, uint32_t opcode,
         uint32_t opcode_token, const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
     const uint32_t *end = &tokens[token_count];
 
-    tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_F32, &ins->declaration.cb.src);
+    if (!tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_F32, &ins->declaration.cb.src))
+    {
+        ins->opcode = VSIR_OP_INVALID;
+        return;
+    }
+
     shader_sm4_set_descriptor_register_range(tpf, &ins->declaration.cb.src.reg, &ins->declaration.cb.range);
     if (opcode_token & VKD3D_SM4_INDEX_TYPE_MASK)
         ins->flags |= VKD3DSI_INDEXED_DYNAMIC;
@@ -1708,7 +1713,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM4_OP_DCL_RESOURCE,                     VSIR_OP_DCL,                              "",     "",
                 shader_sm4_read_dcl_resource},
         {VKD3D_SM4_OP_DCL_CONSTANT_BUFFER,              VSIR_OP_DCL_CONSTANT_BUFFER,              "",     "",
-                shader_sm4_read_dcl_constant_buffer},
+                tpf_read_dcl_constant_buffer},
         {VKD3D_SM4_OP_DCL_SAMPLER,                      VSIR_OP_DCL_SAMPLER,                      "",     "",
                 shader_sm4_read_dcl_sampler},
         {VKD3D_SM4_OP_DCL_INDEX_RANGE,                  VSIR_OP_DCL_INDEX_RANGE,                  "",     "",
