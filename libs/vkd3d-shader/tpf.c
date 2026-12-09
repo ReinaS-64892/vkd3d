@@ -2626,7 +2626,8 @@ static bool tpf_read_dst_operand(struct vkd3d_shader_sm4_parser *tpf, const uint
 
     if (*ptr >= end)
     {
-        WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                "Reached the end of the input stream while reading a destination operand.");
         return false;
     }
     token = **ptr;
@@ -2636,7 +2637,8 @@ static bool tpf_read_dst_operand(struct vkd3d_shader_sm4_parser *tpf, const uint
 
     if (modifier != VKD3DSPSM_NONE)
     {
-        ERR("Invalid source modifier %#x on destination register.\n", modifier);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_INVALID_SHADER,
+                "Encountered source modifier %#x on a destination operand.", modifier);
         return false;
     }
 
