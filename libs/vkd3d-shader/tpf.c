@@ -1293,7 +1293,7 @@ static void shader_sm4_read_dcl_global_flags(struct vsir_instruction *ins, uint3
         sm4->program->f64_denormal_mode = VKD3D_SHADER_DENORMAL_MODE_PRESERVE;
 }
 
-static void shader_sm5_read_fcall(struct vsir_instruction *ins, uint32_t opcode, uint32_t opcode_token,
+static void tpf_read_fcall(struct vsir_instruction *ins, uint32_t opcode, uint32_t opcode_token,
         const uint32_t *tokens, unsigned int token_count, struct vkd3d_shader_sm4_parser *tpf)
 {
     const uint32_t *end = &tokens[token_count];
@@ -1306,7 +1306,9 @@ static void shader_sm5_read_fcall(struct vsir_instruction *ins, uint32_t opcode,
     }
 
     ins->src[0].reg.u.fp_body_idx = *tokens++;
-    tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_OPAQUE, &ins->src[0]);
+
+    if (!tpf_read_src_operand(tpf, &tokens, end, VSIR_DATA_OPAQUE, &ins->src[0]))
+        ins->opcode = VSIR_OP_INVALID;
 }
 
 static void shader_sm5_read_dcl_function_body(struct vsir_instruction *ins, uint32_t opcode,
@@ -1765,7 +1767,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM5_OP_EMIT_STREAM,                      VSIR_OP_EMIT_STREAM,                      "",     "*"},
         {VKD3D_SM5_OP_CUT_STREAM,                       VSIR_OP_CUT_STREAM,                       "",     "*"},
         {VKD3D_SM5_OP_FCALL,                            VSIR_OP_FCALL,                            "",     "O",
-                shader_sm5_read_fcall},
+                tpf_read_fcall},
         {VKD3D_SM5_OP_BUFINFO,                          VSIR_OP_BUFINFO,                          "i",    "*"},
         {VKD3D_SM5_OP_DERIV_RTX_COARSE,                 VSIR_OP_DSX_COARSE,                       "f",    "f"},
         {VKD3D_SM5_OP_DERIV_RTX_FINE,                   VSIR_OP_DSX_FINE,                         "f",    "f"},
