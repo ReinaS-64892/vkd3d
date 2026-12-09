@@ -2546,7 +2546,8 @@ static bool tpf_read_src_operand(struct vkd3d_shader_sm4_parser *tpf, const uint
 
     if (*ptr >= end)
     {
-        WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+        vkd3d_shader_parser_error(&tpf->p, VKD3D_SHADER_ERROR_TPF_END_OF_STREAM,
+                "Reached the end of the input stream while reading a source operand.");
         return false;
     }
     token = **ptr;
