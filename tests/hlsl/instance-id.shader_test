@@ -96,3 +96,24 @@ todo(msl) draw triangle list 3 1 1 1
 todo(opengl) probe (0, 0) f32(0.0, 0.0, 0.0, 0.0)
 todo(msl) draw triangle list 3 1 2 3
 todo(opengl) probe (0, 0) f32(0.0, 0.0, 0.0, 0.0)
+
+% SV_InstanceID is generated at vertex input only. Pass a modified value
+% across the stage boundary to distinguish it from the original instance ID.
+[vertex-shader]
+void main(uint vertex : SV_VertexID, uint instance : SV_InstanceID,
+        out float4 position : SV_Position, out nointerpolation uint id : SV_InstanceID)
+{
+    float2 uv = float2(vertex & 1, vertex >> 1);
+    position = float4(uv * 4.0 - 1.0, 0.0, 1.0);
+    id = instance + 7;
+}
+
+[pixel shader]
+float4 main(float4 position : SV_Position, nointerpolation uint id : SV_InstanceID) : SV_Target
+{
+    return float4(id, 0.0, 0.0, 1.0);
+}
+
+[test]
+draw triangle list 3 1
+probe (320, 240) f32(7.0, 0.0, 0.0, 1.0)
