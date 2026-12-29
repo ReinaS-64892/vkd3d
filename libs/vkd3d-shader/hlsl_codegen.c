@@ -1001,25 +1001,55 @@ static bool hlsl_transform_ir_once(struct hlsl_ctx *ctx,
 
 typedef struct hlsl_ir_node *(*PFN_replace_func)(struct hlsl_ctx *, struct hlsl_ir_node *, struct hlsl_block *);
 
-static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+struct fold_list
+{
+    struct hlsl_ir_node **nodes;
+    size_t count, capacity;
+};
+
+static bool collect_fold_node(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct fold_list *list = context;
+
+    if (instr->type != HLSL_IR_EXPR && instr->type != HLSL_IR_SWIZZLE)
+        return false;
+
+    if (hlsl_array_reserve(ctx, (void **)&list->nodes, &list->capacity, list->count + 1, sizeof(*list->nodes)))
+        list->nodes[list->count++] = instr;
+    return false;
+}
+
+static bool replace_instr(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr,
+        PFN_replace_func func, struct fold_list *next)
 {
     struct hlsl_ir_node *replacement;
-    PFN_replace_func func = context;
     struct hlsl_block block;
 
     hlsl_block_init(&block);
     if ((replacement = func(ctx, instr, &block)))
     {
+        if (next)
+            hlsl_transform_ir(ctx, collect_fold_node, &block, next);
         list_move_before(&instr->entry, &block.instrs);
         if (replacement != instr)
+        {
             hlsl_replace_node(instr, replacement);
-        return true;
+            return true;
+        }
     }
     else
     {
         hlsl_block_cleanup(&block);
-        return false;
     }
+
+    if (next)
+        collect_fold_node(ctx, instr, next);
+    return !!replacement;
+}
+
+static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    return replace_instr(ctx, instr, context, NULL);
 }
 
 /* Specific form of transform_ir() for passes which replace a single instruction
@@ -10291,20 +10321,52 @@ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
 
 static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
 {
+    static const struct
+    {
+        enum hlsl_ir_node_type type;
+        PFN_replace_func func;
+    }
+    passes[] =
+    {
+        {HLSL_IR_EXPR,    hlsl_fold_constant_exprs},
+        {HLSL_IR_EXPR,    hlsl_fold_binary_exprs},
+        {HLSL_IR_EXPR,    fold_unary_identities},
+        {HLSL_IR_EXPR,    fold_conditional_identities},
+        {HLSL_IR_EXPR,    hlsl_fold_constant_identities},
+        {HLSL_IR_SWIZZLE, hlsl_fold_constant_swizzles},
+    };
+    struct fold_list current = {0}, next = {0}, tmp;
     bool progress, any_progress = false;
+    size_t i, j;
 
+    /* These passes only replace the current expression or swizzle. Walk the
+     * entire IR once, then keep candidates in traversal order. Newly emitted
+     * instructions must first be visited by the following pass. */
+    hlsl_transform_ir(ctx, collect_fold_node, block, &current);
     do
     {
-        progress = replace_ir(ctx, hlsl_fold_constant_exprs, block);
-        progress |= replace_ir(ctx, hlsl_fold_binary_exprs, block);
-        progress |= replace_ir(ctx, fold_unary_identities, block);
-        progress |= replace_ir(ctx, fold_conditional_identities, block);
-        progress |= replace_ir(ctx, hlsl_fold_constant_identities, block);
-        progress |= replace_ir(ctx, hlsl_fold_constant_swizzles, block);
+        progress = false;
+        for (i = 0; i < ARRAY_SIZE(passes) && !ctx->result; ++i)
+        {
+            next.count = 0;
+            for (j = 0; j < current.count && !ctx->result; ++j)
+            {
+                struct hlsl_ir_node *instr = current.nodes[j];
 
+                if (instr->type == passes[i].type)
+                    progress |= replace_instr(ctx, instr, passes[i].func, &next);
+                else
+                    collect_fold_node(ctx, instr, &next);
+            }
+            tmp = current;
+            current = next;
+            next = tmp;
+        }
         any_progress |= progress;
-    } while (progress);
+    } while (progress && !ctx->result);
 
+    vkd3d_free(current.nodes);
+    vkd3d_free(next.nodes);
     return any_progress;
 }
 
