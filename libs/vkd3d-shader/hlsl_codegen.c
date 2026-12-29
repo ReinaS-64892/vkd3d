@@ -3943,6 +3943,13 @@ enum validation_result
     DEREF_VALIDATION_NOT_CONSTANT,
 };
 
+/* Keep candidate groups in creation order within each bucket. Use one-based
+ * indices since growing the group array may move it. */
+struct vectorize_bucket
+{
+    size_t first, last;
+};
+
 struct vectorize_exprs_state
 {
     struct vectorizable_exprs_group
@@ -3950,7 +3957,9 @@ struct vectorize_exprs_state
         struct hlsl_block *block;
         struct hlsl_ir_expr *exprs[4];
         uint8_t expr_count, component_count;
+        size_t next;
     } *groups;
+    struct vectorize_bucket buckets[128];
     size_t count, capacity;
 };
 
@@ -4090,15 +4099,17 @@ static bool is_op_elementwise(enum hlsl_ir_expr_op op)
 static void record_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_expr *expr, struct vectorize_exprs_state *state)
 {
+    struct vectorize_bucket *bucket = &state->buckets[(((uintptr_t)block >> 4) ^ expr->op) % ARRAY_SIZE(state->buckets)];
+
     if (expr->node.data_type->class > HLSL_CLASS_VECTOR)
         return;
 
     if (!is_op_elementwise(expr->op))
         return;
 
-    for (size_t i = 0; i < state->count; ++i)
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
     {
-        struct vectorizable_exprs_group *group = &state->groups[i];
+        struct vectorizable_exprs_group *group = &state->groups[i - 1];
         struct hlsl_ir_expr *other = group->exprs[0];
 
         /* These are SSA instructions, which means they have the same value
@@ -4123,7 +4134,12 @@ static void record_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_block *bl
     state->groups[state->count].exprs[0] = expr;
     state->groups[state->count].expr_count = 1;
     state->groups[state->count].component_count = expr->node.data_type->e.numeric.dimx;
-    ++state->count;
+    state->groups[state->count].next = 0;
+    if (bucket->last)
+        state->groups[bucket->last - 1].next = state->count + 1;
+    else
+        bucket->first = state->count + 1;
+    bucket->last = ++state->count;
 }
 
 static void find_vectorizable_expr_groups(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -4457,7 +4473,9 @@ struct vectorize_stores_state
         uint8_t writemasks[4];
         uint8_t store_count;
         bool dirty;
+        size_t next;
     } *groups;
+    struct vectorize_bucket buckets[128];
     size_t count, capacity;
 };
 
@@ -4505,9 +4523,26 @@ static bool can_vectorize_store(struct hlsl_ctx *ctx, struct hlsl_ir_store *stor
     return true;
 }
 
+static struct vectorize_bucket *get_store_bucket(struct vectorize_stores_state *state, struct hlsl_ir_var *var)
+{
+    return &state->buckets[((uintptr_t)var >> 4) % ARRAY_SIZE(state->buckets)];
+}
+
+static void mark_store_groups_dirty(struct vectorize_stores_state *state, struct hlsl_ir_var *var)
+{
+    struct vectorize_bucket *bucket = get_store_bucket(state, var);
+
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
+    {
+        if (state->groups[i - 1].stores[0]->lhs.var == var)
+            state->groups[i - 1].dirty = true;
+    }
+}
+
 static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_store *store, struct vectorize_stores_state *state)
 {
+    struct vectorize_bucket *bucket = get_store_bucket(state, store->lhs.var);
     unsigned int path_len;
     uint8_t writemask;
 
@@ -4521,17 +4556,13 @@ static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *b
          * vectorizable.)
          * We could be more granular, but we'll defer that until it comes
          * up in practice. */
-        for (size_t i = 0; i < state->count; ++i)
-        {
-            if (state->groups[i].stores[0]->lhs.var == store->lhs.var)
-                state->groups[i].dirty = true;
-        }
+        mark_store_groups_dirty(state, store->lhs.var);
         return;
     }
 
-    for (size_t i = 0; i < state->count; ++i)
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
     {
-        struct vectorizable_stores_group *group = &state->groups[i];
+        struct vectorizable_stores_group *group = &state->groups[i - 1];
         struct hlsl_ir_store *other = group->stores[0];
 
         if (group->dirty)
@@ -4596,17 +4627,12 @@ static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *b
     state->groups[state->count].writemasks[0] = writemask;
     state->groups[state->count].store_count = 1;
     state->groups[state->count].dirty = false;
-    ++state->count;
-}
-
-static void mark_store_groups_dirty(struct hlsl_ctx *ctx,
-        struct vectorize_stores_state *state, struct hlsl_ir_var *var)
-{
-    for (unsigned int i = 0; i < state->count; ++i)
-    {
-        if (state->groups[i].stores[0]->lhs.var == var)
-            state->groups[i].dirty = true;
-    }
+    state->groups[state->count].next = 0;
+    if (bucket->last)
+        state->groups[bucket->last - 1].next = state->count + 1;
+    else
+        bucket->first = state->count + 1;
+    bucket->last = ++state->count;
 }
 
 static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -4628,7 +4654,7 @@ static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_blo
              * would be incorrect.
              * Therefore invalidate all stores to this variable. As above, we
              * could be more granular if necessary. */
-            mark_store_groups_dirty(ctx, state, hlsl_ir_load(instr)->src.var);
+            mark_store_groups_dirty(state, hlsl_ir_load(instr)->src.var);
         }
         else if (instr->type == HLSL_IR_INTERLOCKED)
         {
@@ -4636,7 +4662,7 @@ static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_blo
              * and it is at the same time both a store and a load, thus, we
              * should also mark all stores to this variable as dirty once we
              * find one.*/
-            mark_store_groups_dirty(ctx, state, hlsl_ir_interlocked(instr)->dst.var);
+            mark_store_groups_dirty(state, hlsl_ir_interlocked(instr)->dst.var);
         }
         else if (instr->type == HLSL_IR_IF)
         {
