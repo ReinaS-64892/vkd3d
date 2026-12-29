@@ -3306,6 +3306,11 @@ static struct hlsl_ir_node *add_user_call(struct hlsl_ctx *ctx, struct hlsl_ir_f
                 hlsl_error(ctx, &arg->loc, VKD3D_SHADER_ERROR_HLSL_MODIFIES_CONST,
                         "Output argument to \"%s\" is const.", func->func->name);
 
+            /* Append and RestartStrip operate on the bound stream. Copying its handle
+             * back across a branch obscures the uniform source of later emits. */
+            if (param->data_type->class == HLSL_CLASS_STREAM_OUTPUT && (param->storage_modifiers & HLSL_STORAGE_IN))
+                continue;
+
             load = hlsl_block_add_simple_load(ctx, args->instrs, param, &arg->loc);
             if (!add_assignment(ctx, args->instrs, arg, ASSIGN_OP_ASSIGN, load, true))
                 return NULL;

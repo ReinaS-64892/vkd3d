@@ -1,0 +1,25 @@
+[require]
+shader model >= 4.0
+geometry-shader
+
+[geometry-shader]
+struct vertex
+{
+    float4 pos : SV_Position;
+    nointerpolation uint id : SV_InstanceID;
+};
+
+void emit_vertex(inout TriangleStream<vertex> stream, vertex v)
+{
+    stream.Append(v);
+}
+
+[maxvertexcount(3)]
+void main(triangle vertex input[3], inout TriangleStream<vertex> stream)
+{
+    emit_vertex(stream, input[0]);
+    if (input[0].id)
+        emit_vertex(stream, input[1]);
+    emit_vertex(stream, input[2]);
+    stream.RestartStrip();
+}

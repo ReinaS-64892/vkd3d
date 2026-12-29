@@ -3330,6 +3330,7 @@ bool sm4_sysval_semantic_from_semantic_name(enum vkd3d_shader_sysval_semantic *s
         {"position",                    true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_POSITION},
         {"sv_clipdistance",             true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_CLIP_DISTANCE},
         {"sv_culldistance",             true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_CULL_DISTANCE},
+        {"sv_instanceid",               true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_NONE},
         {"sv_isfrontface",              true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_IS_FRONT_FACE},
         {"sv_position",                 true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_POSITION},
         {"sv_primitiveid",              true,  VKD3D_SHADER_TYPE_GEOMETRY,  VKD3D_SHADER_SV_PRIMITIVE_ID},
@@ -3397,6 +3398,8 @@ bool sm4_sysval_semantic_from_semantic_name(enum vkd3d_shader_sysval_semantic *s
             *sysval_semantic = VKD3D_SHADER_SV_CLIP_DISTANCE;
         else if (!ascii_strcasecmp(semantic_name, "sv_culldistance") && semantic_idx <= 1)
             *sysval_semantic = VKD3D_SHADER_SV_CULL_DISTANCE;
+        else if (!ascii_strcasecmp(semantic_name, "sv_instanceid"))
+            *sysval_semantic = VKD3D_SHADER_SV_NONE;
         else if (has_sv_prefix)
             return false;
         else
