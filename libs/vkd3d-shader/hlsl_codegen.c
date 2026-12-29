@@ -2818,16 +2818,24 @@ static bool dse_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
 
 struct copy_propagation_value
 {
-    unsigned int timestamp;
+    unsigned int timestamp, component;
     /* If node is NULL, the value was dynamically written and thus, it is unknown.*/
     struct hlsl_ir_node *node;
-    unsigned int component;
 };
 
 struct copy_propagation_component_trace
 {
-    struct copy_propagation_value *records;
-    size_t record_count, record_capacity;
+    /* Most components only have a single write in a scope. */
+    size_t count;
+    union
+    {
+        struct copy_propagation_value single;
+        struct
+        {
+            struct copy_propagation_value *records;
+            size_t capacity;
+        } array;
+    } u;
 };
 
 /* Definitions form two stacks: one per variable for lookup, and one per
@@ -2860,7 +2868,10 @@ static void copy_propagation_pop_scope(struct copy_propagation_state *state)
         def->var->copy_def = def->outer;
         state->defs = def->previous;
         for (i = 0; i < def->component_count; ++i)
-            vkd3d_free(def->traces[i].records);
+        {
+            if (def->traces[i].count > 1)
+                vkd3d_free(def->traces[i].u.array.records);
+        }
         vkd3d_free(def);
     }
     --state->scope_count;
@@ -2872,15 +2883,21 @@ static void copy_propagation_state_destroy(struct copy_propagation_state *state)
         copy_propagation_pop_scope(state);
 }
 
+static struct copy_propagation_value *copy_propagation_records(struct copy_propagation_component_trace *trace)
+{
+    return trace->count > 1 ? trace->u.array.records : &trace->u.single;
+}
+
 static struct copy_propagation_value *copy_propagation_get_value_at_time(
         struct copy_propagation_component_trace *trace, unsigned int time)
 {
-    int r;
+    struct copy_propagation_value *records = copy_propagation_records(trace);
+    size_t i;
 
-    for (r = trace->record_count - 1; r >= 0; --r)
+    for (i = trace->count; i; --i)
     {
-        if (trace->records[r].timestamp < time)
-            return &trace->records[r];
+        if (records[i - 1].timestamp < time)
+            return &records[i - 1];
     }
 
     return NULL;
@@ -2946,17 +2963,34 @@ static void copy_propagation_trace_record_value(struct hlsl_ctx *ctx,
         struct copy_propagation_component_trace *trace, struct hlsl_ir_node *node,
         unsigned int component, unsigned int time)
 {
-    VKD3D_ASSERT(!trace->record_count || trace->records[trace->record_count - 1].timestamp < time);
+    struct copy_propagation_value *record;
 
-    if (!hlsl_array_reserve(ctx, (void **)&trace->records, &trace->record_capacity,
-            trace->record_count + 1, sizeof(trace->records[0])))
-        return;
+    VKD3D_ASSERT(!trace->count || copy_propagation_records(trace)[trace->count - 1].timestamp < time);
 
-    trace->records[trace->record_count].timestamp = time;
-    trace->records[trace->record_count].node = node;
-    trace->records[trace->record_count].component = component;
+    if (!trace->count)
+        record = &trace->u.single;
+    else
+    {
+        if (trace->count == 1)
+        {
+            struct copy_propagation_value *records;
 
-    ++trace->record_count;
+            if (!(records = hlsl_alloc(ctx, 2 * sizeof(*records))))
+                return;
+            records[0] = trace->u.single;
+            trace->u.array.records = records;
+            trace->u.array.capacity = 2;
+        }
+        else if (!hlsl_array_reserve(ctx, (void **)&trace->u.array.records, &trace->u.array.capacity,
+                trace->count + 1, sizeof(*record)))
+            return;
+        record = &trace->u.array.records[trace->count];
+    }
+
+    record->timestamp = time;
+    record->node = node;
+    record->component = component;
+    ++trace->count;
 }
 
 static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct copy_propagation_var_def *var_def,
@@ -2974,9 +3008,9 @@ static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct co
             struct copy_propagation_component_trace *trace = &var_def->traces[comp + i];
 
             /* Don't add an invalidate record if it is already present. */
-            if (trace->record_count && trace->records[trace->record_count - 1].timestamp == time)
+            if (trace->count && copy_propagation_records(trace)[trace->count - 1].timestamp == time)
             {
-                VKD3D_ASSERT(!trace->records[trace->record_count - 1].node);
+                VKD3D_ASSERT(!copy_propagation_records(trace)[trace->count - 1].node);
                 continue;
             }
 
