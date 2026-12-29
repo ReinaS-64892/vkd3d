@@ -3108,18 +3108,15 @@ static void copy_propagation_set_value(struct hlsl_ctx *ctx, struct copy_propaga
 
 static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
         const struct copy_propagation_state *state, const struct hlsl_ir_load *load,
-        uint32_t swizzle, struct hlsl_ir_node *instr)
+        uint32_t swizzle, struct hlsl_ir_node *instr, unsigned int start, unsigned int count)
 {
     const unsigned int instr_component_count = hlsl_type_component_count(instr->data_type);
     const struct hlsl_deref *deref = &load->src;
     const struct hlsl_ir_var *var = deref->var;
     struct hlsl_ir_node *new_instr = NULL;
     unsigned int time = load->node.index;
-    unsigned int start, count, i;
+    unsigned int i;
     uint32_t ret_swizzle = 0;
-
-    if (!hlsl_component_index_range_from_deref(ctx, deref, &start, &count))
-        return false;
 
     for (i = 0; i < instr_component_count; ++i)
     {
@@ -3164,18 +3161,15 @@ static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
 
 static bool copy_propagation_replace_with_constant_vector(struct hlsl_ctx *ctx,
         const struct copy_propagation_state *state, const struct hlsl_ir_load *load,
-        uint32_t swizzle, struct hlsl_ir_node *instr)
+        uint32_t swizzle, struct hlsl_ir_node *instr, unsigned int start, unsigned int count)
 {
     const unsigned int instr_component_count = hlsl_type_component_count(instr->data_type);
     const struct hlsl_deref *deref = &load->src;
     const struct hlsl_ir_var *var = deref->var;
     struct hlsl_constant_value values = {0};
     unsigned int time = load->node.index;
-    unsigned int start, count, i;
+    unsigned int i;
     struct hlsl_ir_node *cons;
-
-    if (!hlsl_component_index_range_from_deref(ctx, deref, &start, &count))
-        return false;
 
     for (i = 0; i < instr_component_count; ++i)
     {
@@ -3524,6 +3518,20 @@ done:
     return success;
 }
 
+static bool copy_propagation_replace_load(struct hlsl_ctx *ctx, const struct copy_propagation_state *state,
+        const struct hlsl_ir_load *load, uint32_t swizzle, struct hlsl_ir_node *instr)
+{
+    unsigned int start, count;
+
+    /* Only a dynamically indexed load can be replaced with another dereference.
+     * For a constant path both propagation strategies use the same range. */
+    if (!hlsl_component_index_range_from_deref(ctx, &load->src, &start, &count))
+        return copy_propagation_replace_with_deref(ctx, state, load, swizzle, instr);
+
+    return copy_propagation_replace_with_constant_vector(ctx, state, load, swizzle, instr, start, count)
+            || copy_propagation_replace_with_single_instr(ctx, state, load, swizzle, instr, start, count);
+}
+
 static bool copy_propagation_transform_load(struct hlsl_ctx *ctx,
         struct hlsl_ir_load *load, struct copy_propagation_state *state)
 {
@@ -3573,16 +3581,7 @@ static bool copy_propagation_transform_load(struct hlsl_ctx *ctx,
             vkd3d_unreachable();
     }
 
-    if (copy_propagation_replace_with_constant_vector(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    if (copy_propagation_replace_with_single_instr(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    if (copy_propagation_replace_with_deref(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    return false;
+    return copy_propagation_replace_load(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node);
 }
 
 static bool copy_propagation_transform_swizzle(struct hlsl_ctx *ctx,
@@ -3594,16 +3593,7 @@ static bool copy_propagation_transform_swizzle(struct hlsl_ctx *ctx,
         return false;
     load = hlsl_ir_load(swizzle->val.node);
 
-    if (copy_propagation_replace_with_constant_vector(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    if (copy_propagation_replace_with_single_instr(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    if (copy_propagation_replace_with_deref(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    return false;
+    return copy_propagation_replace_load(ctx, state, load, swizzle->u.vector, &swizzle->node);
 }
 
 static bool copy_propagation_transform_object_load(struct hlsl_ctx *ctx,
