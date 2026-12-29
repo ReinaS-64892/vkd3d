@@ -5355,6 +5355,28 @@ static struct hlsl_ir_node *fold_trivial_swizzles(struct hlsl_ctx *ctx,
     return swizzle->val.node;
 }
 
+static bool fold_and_collect_swizzles(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    if (instr->type != HLSL_IR_SWIZZLE)
+        return false;
+    return replace_instr(ctx, instr, fold_swizzle_chains, context);
+}
+
+static bool fold_swizzles(struct hlsl_ctx *ctx, struct hlsl_block *block)
+{
+    struct fold_list swizzles = {0};
+    bool progress;
+    size_t i;
+
+    /* Finish composing chains before removing identity swizzles, including
+     * any emitted by the first pass. */
+    progress = hlsl_transform_ir(ctx, fold_and_collect_swizzles, block, &swizzles);
+    for (i = 0; i < swizzles.count && !ctx->result; ++i)
+        progress |= replace_instr(ctx, swizzles.nodes[i], fold_trivial_swizzles, NULL);
+    vkd3d_free(swizzles.nodes);
+    return progress;
+}
+
 static bool remove_trivial_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
 {
     struct hlsl_ir_constant *condition;
@@ -10379,8 +10401,7 @@ static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *bod
     {
         progress = simplify_exprs(ctx, body);
         progress |= hlsl_copy_propagation_execute(ctx, body);
-        progress |= replace_ir(ctx, fold_swizzle_chains, body);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, body);
+        progress |= fold_swizzles(ctx, body);
         progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, body, NULL);
 
         any_progress |= progress;
@@ -15891,8 +15912,7 @@ static void loop_unrolling_simplify(struct hlsl_ctx *ctx, struct hlsl_block *blo
         current_index = index_instructions(block, *index);
         progress |= copy_propagation_transform_block(ctx, block, state);
 
-        progress |= replace_ir(ctx, fold_swizzle_chains, block);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, block);
+        progress |= fold_swizzles(ctx, block);
         progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, block, NULL);
     } while (progress);
 
@@ -17093,8 +17113,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
         progress = vectorize_exprs(ctx, body);
         compute_liveness(ctx, body);
         progress |= hlsl_transform_ir(ctx, dce, body, NULL);
-        progress |= replace_ir(ctx, fold_swizzle_chains, body);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, body);
+        progress |= fold_swizzles(ctx, body);
         progress |= vectorize_stores(ctx, body);
     } while (progress);
 
