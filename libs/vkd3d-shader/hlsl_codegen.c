@@ -2998,7 +2998,8 @@ static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct co
 {
     unsigned i;
 
-    TRACE_(copyprop)("Invalidate variable %s[%u]%s.\n", var_def->var->name, comp, debug_hlsl_writemask(writemask));
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Invalidate variable %s[%u]%s.\n", var_def->var->name, comp, debug_hlsl_writemask(writemask));
 
     VKD3D_ASSERT(writemask);
     for (i = 0; i < 4; ++i)
@@ -3096,8 +3097,9 @@ static void copy_propagation_set_value(struct hlsl_ctx *ctx, struct copy_propaga
         {
             struct copy_propagation_component_trace *trace = &var_def->traces[comp + i];
 
-            TRACE_(copyprop)("Variable %s[%u] is written by instruction %p%s.\n",
-                    var_def->var->name, comp + i, instr, debug_hlsl_writemask(1u << i));
+            if (TRACE_ON_(copyprop))
+                TRACE_(copyprop)("Variable %s[%u] is written by instruction %p%s.\n",
+                        var_def->var->name, comp + i, instr, debug_hlsl_writemask(1u << i));
 
             copy_propagation_trace_record_value(ctx, trace, instr, j++, time);
         }
@@ -3133,16 +3135,18 @@ static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
         }
         else if (new_instr != value->node)
         {
-            TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
-                    var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count));
+            if (TRACE_ON_(copyprop))
+                TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
+                        var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count));
             return false;
         }
         hlsl_swizzle_set_component(&ret_swizzle, i, value->component);
     }
 
-    TRACE_(copyprop)("Load from %s[%u-%u]%s propagated as instruction %p%s.\n",
-            var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count),
-            new_instr, debug_hlsl_swizzle(ret_swizzle, instr_component_count));
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Load from %s[%u-%u]%s propagated as instruction %p%s.\n",
+                var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count),
+                new_instr, debug_hlsl_swizzle(ret_swizzle, instr_component_count));
 
     if (new_instr->data_type->class == HLSL_CLASS_SCALAR || new_instr->data_type->class == HLSL_CLASS_VECTOR)
     {
@@ -3188,8 +3192,9 @@ static bool copy_propagation_replace_with_constant_vector(struct hlsl_ctx *ctx,
         return false;
     list_add_before(&instr->entry, &cons->entry);
 
-    TRACE_(copyprop)("Load from %s[%u-%u]%s turned into a constant %p.\n",
-            var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count), cons);
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Load from %s[%u-%u]%s turned into a constant %p.\n",
+                var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count), cons);
 
     hlsl_replace_node(instr, cons);
     return true;
@@ -8085,8 +8090,9 @@ static void allocate_instr_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir_no
         instr->reg.id = ctx->ssa_count++;
     }
 
-    TRACE("Allocated anonymous expression @%u to %s.\n", instr->index,
-            debug_register(instr->reg, instr->data_type));
+    if (TRACE_ON())
+        TRACE("Allocated anonymous expression @%u to %s.\n", instr->index,
+                debug_register(instr->reg, instr->data_type));
 }
 
 static void allocate_variable_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir_var *var)
@@ -8118,8 +8124,9 @@ static void allocate_variable_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir
 
             ctx->temp_count += reg->allocation_size;
 
-            TRACE("Allocated %s to %s.\n", var->name,
-                    debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
+            if (TRACE_ON())
+                TRACE("Allocated %s to %s.\n", var->name,
+                        debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
         }
     }
 }
