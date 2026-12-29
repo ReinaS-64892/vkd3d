@@ -2830,69 +2830,46 @@ struct copy_propagation_component_trace
     size_t record_count, record_capacity;
 };
 
+/* Definitions form two stacks: one per variable for lookup, and one per
+ * propagation state for unwinding a scope without scanning other variables. */
 struct copy_propagation_var_def
 {
-    struct rb_entry entry;
+    struct copy_propagation_var_def *outer, *previous;
     struct hlsl_ir_var *var;
+    const struct copy_propagation_state *state;
+    unsigned int depth, component_count;
     struct copy_propagation_component_trace traces[];
 };
 
 struct copy_propagation_state
 {
-    struct rb_tree *scope_var_defs;
-    size_t scope_count, scopes_capacity;
+    struct copy_propagation_var_def *defs;
+    unsigned int scope_count;
     struct hlsl_ir_node *stop;
     bool stopped;
 };
 
-static int copy_propagation_var_def_compare(const void *key, const struct rb_entry *entry)
+static void copy_propagation_pop_scope(struct copy_propagation_state *state)
 {
-    struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-
-    return vkd3d_ptr_compare(key, var_def->var);
-}
-
-static void copy_propagation_var_def_destroy(struct rb_entry *entry, void *context)
-{
-    struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-    unsigned int component_count = hlsl_type_component_count(var_def->var->data_type);
+    struct copy_propagation_var_def *def;
     unsigned int i;
 
-    for (i = 0; i < component_count; ++i)
-        vkd3d_free(var_def->traces[i].records);
-    vkd3d_free(var_def);
-}
-
-static size_t copy_propagation_push_scope(struct copy_propagation_state *state, struct hlsl_ctx *ctx)
-{
-    if (!(hlsl_array_reserve(ctx, (void **)&state->scope_var_defs, &state->scopes_capacity,
-            state->scope_count + 1, sizeof(*state->scope_var_defs))))
-        return false;
-
-    rb_init(&state->scope_var_defs[state->scope_count++], copy_propagation_var_def_compare);
-
-    return state->scope_count;
-}
-
-static size_t copy_propagation_pop_scope(struct copy_propagation_state *state)
-{
-    rb_destroy(&state->scope_var_defs[--state->scope_count], copy_propagation_var_def_destroy, NULL);
-
-    return state->scope_count;
-}
-
-static bool copy_propagation_state_init(struct copy_propagation_state *state, struct hlsl_ctx *ctx)
-{
-    memset(state, 0, sizeof(*state));
-
-    return copy_propagation_push_scope(state, ctx);
+    while ((def = state->defs) && def->depth == state->scope_count)
+    {
+        VKD3D_ASSERT(def->var->copy_def == def);
+        def->var->copy_def = def->outer;
+        state->defs = def->previous;
+        for (i = 0; i < def->component_count; ++i)
+            vkd3d_free(def->traces[i].records);
+        vkd3d_free(def);
+    }
+    --state->scope_count;
 }
 
 static void copy_propagation_state_destroy(struct copy_propagation_state *state)
 {
-    while (copy_propagation_pop_scope(state));
-
-    vkd3d_free(state->scope_var_defs);
+    while (state->scope_count)
+        copy_propagation_pop_scope(state);
 }
 
 static struct copy_propagation_value *copy_propagation_get_value_at_time(
@@ -2912,27 +2889,14 @@ static struct copy_propagation_value *copy_propagation_get_value_at_time(
 static struct copy_propagation_value *copy_propagation_get_value(const struct copy_propagation_state *state,
         const struct hlsl_ir_var *var, unsigned int component, unsigned int time)
 {
-    for (size_t i = state->scope_count - 1; i < state->scope_count; i--)
+    struct copy_propagation_var_def *def;
+    struct copy_propagation_value *value;
+
+    for (def = var->copy_def; def && def->state == state; def = def->outer)
     {
-        struct rb_tree *tree = &state->scope_var_defs[i];
-        struct rb_entry *entry = rb_get(tree, var);
-        if (entry)
-        {
-            struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-            unsigned int component_count = hlsl_type_component_count(var->data_type);
-            struct copy_propagation_value *value;
-
-            VKD3D_ASSERT(component < component_count);
-            value = copy_propagation_get_value_at_time(&var_def->traces[component], time);
-
-            if (!value)
-                continue;
-
-            if (value->node)
-                return value;
-            else
-                return NULL;
-        }
+        VKD3D_ASSERT(component < def->component_count);
+        if ((value = copy_propagation_get_value_at_time(&def->traces[component], time)))
+            return value->node ? value : NULL;
     }
 
     return NULL;
@@ -2942,16 +2906,12 @@ static struct copy_propagation_value *copy_propagation_get_value(const struct co
 static bool copy_propagation_is_written_between(const struct copy_propagation_state *state,
         const struct hlsl_ir_var *var, unsigned int component, unsigned int start, unsigned int end)
 {
-    for (size_t i = state->scope_count - 1; i < state->scope_count; i--)
-    {
-        struct rb_entry *entry = rb_get(&state->scope_var_defs[i], var);
-        struct copy_propagation_var_def *var_def;
-        struct copy_propagation_value *value;
+    struct copy_propagation_var_def *def;
+    struct copy_propagation_value *value;
 
-        if (!entry)
-            continue;
-        var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-        if ((value = copy_propagation_get_value_at_time(&var_def->traces[component], end)))
+    for (def = var->copy_def; def && def->state == state; def = def->outer)
+    {
+        if ((value = copy_propagation_get_value_at_time(&def->traces[component], end)))
             return value->timestamp > start;
     }
 
@@ -2961,22 +2921,23 @@ static bool copy_propagation_is_written_between(const struct copy_propagation_st
 static struct copy_propagation_var_def *copy_propagation_create_var_def(struct hlsl_ctx *ctx,
         struct copy_propagation_state *state, struct hlsl_ir_var *var)
 {
-    struct rb_tree *tree = &state->scope_var_defs[state->scope_count - 1];
-    struct rb_entry *entry = rb_get(tree, var);
-    struct copy_propagation_var_def *var_def;
-    unsigned int component_count = hlsl_type_component_count(var->data_type);
-    int res;
+    struct copy_propagation_var_def *var_def = var->copy_def;
+    unsigned int component_count;
 
-    if (entry)
-        return RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
+    if (var_def && var_def->state == state && var_def->depth == state->scope_count)
+        return var_def;
 
+    component_count = hlsl_type_component_count(var->data_type);
     if (!(var_def = hlsl_alloc(ctx, offsetof(struct copy_propagation_var_def, traces[component_count]))))
         return NULL;
 
     var_def->var = var;
-
-    res = rb_put(tree, var, &var_def->entry);
-    VKD3D_ASSERT(!res);
+    var_def->component_count = component_count;
+    var_def->depth = state->scope_count;
+    var_def->state = state;
+    var_def->outer = var->copy_def;
+    var_def->previous = state->defs;
+    state->defs = var->copy_def = var_def;
 
     return var_def;
 }
@@ -3786,15 +3747,13 @@ static bool copy_propagation_process_if(struct hlsl_ctx *ctx, struct hlsl_ir_if 
 {
     bool progress = false;
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &iff->then_block, state);
     if (state->stopped)
         return progress;
     copy_propagation_pop_scope(state);
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &iff->else_block, state);
     if (state->stopped)
         return progress;
@@ -3829,16 +3788,14 @@ static bool copy_propagation_process_loop(struct hlsl_ctx *ctx, struct hlsl_ir_l
     copy_propagation_invalidate_from_block(ctx, state, &loop->body, loop->node.index);
     copy_propagation_invalidate_from_block(ctx, state, &loop->iter, loop->node.index);
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &loop->body, state);
     if (state->stopped)
         return progress;
     copy_propagation_pop_scope(state);
 
     /* The existence of 'continue' means this can't be in the same scope. */
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &loop->iter, state);
     if (state->stopped)
         return progress;
@@ -3855,8 +3812,7 @@ static bool copy_propagation_process_switch(struct hlsl_ctx *ctx, struct hlsl_ir
 
     LIST_FOR_EACH_ENTRY(c, &s->cases, struct hlsl_ir_switch_case, entry)
     {
-        if (!copy_propagation_push_scope(state, ctx))
-            return false;
+        ++state->scope_count;
         progress |= copy_propagation_transform_block(ctx, &c->body, state);
         if (state->stopped)
             return progress;
@@ -3936,16 +3892,13 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
 bool hlsl_copy_propagation_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
 {
-    struct copy_propagation_state state;
+    struct copy_propagation_state state = {.scope_count = 1};
     bool progress;
 
     if (ctx->result)
         return false;
 
     index_instructions(block, 1);
-
-    if (!copy_propagation_state_init(&state, ctx))
-        return false;
 
     progress = copy_propagation_transform_block(ctx, block, &state);
 
@@ -15904,8 +15857,7 @@ static void loop_unrolling_simplify(struct hlsl_ctx *ctx, struct hlsl_block *blo
         state->stopped = false;
         for (size_t i = state->scope_count; scopes_depth < i; --i)
             copy_propagation_pop_scope(state);
-        if (!copy_propagation_push_scope(state, ctx))
-            return;
+        ++state->scope_count;
 
         progress = simplify_exprs(ctx, block);
 
@@ -16104,7 +16056,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
     struct hlsl_block draft, tmp_dst, loop_body;
     struct hlsl_ir_var *broken, *continued;
     unsigned int max_iterations, i, index;
-    struct copy_propagation_state state;
+    struct copy_propagation_state state = {.scope_count = 1};
     struct hlsl_ir_if *target_if;
 
     hlsl_block_init(&draft);
@@ -16120,8 +16072,6 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
         goto fail;
 
     max_iterations = loop_unrolling_get_max_iterations(ctx, loop, unroll_limit);
-    if (!copy_propagation_state_init(&state, ctx))
-        goto fail;
 
     state.stop = &loop->node;
     index_instructions(block, 2);
@@ -16140,8 +16090,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
     state.stop = LIST_ENTRY(list_head(&tmp_dst.instrs), struct hlsl_ir_node, entry);
     hlsl_block_add_block(&draft, &tmp_dst);
 
-    if (!copy_propagation_push_scope(&state, ctx))
-        goto fail;
+    ++state.scope_count;
     loop_unrolling_simplify(ctx, &draft, &state, &index);
 
     /* As an optimization, we only remove jumps from the loop's body once. */
@@ -16151,8 +16100,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
 
     for (i = 0; i < max_iterations; ++i)
     {
-        if (!copy_propagation_push_scope(&state, ctx))
-            goto fail;
+        ++state.scope_count;
 
         loop_unrolling_generate_const_bool_store(ctx, continued, false, &tmp_dst, &loop->node.loc);
         hlsl_block_add_block(&target_if->then_block, &tmp_dst);
