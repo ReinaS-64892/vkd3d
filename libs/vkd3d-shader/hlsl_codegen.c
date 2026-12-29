@@ -2853,6 +2853,7 @@ struct copy_propagation_state
 {
     struct copy_propagation_var_def *defs;
     unsigned int scope_count;
+    unsigned int next_index;
     struct hlsl_ir_node *stop;
     bool stopped;
 };
@@ -3864,6 +3865,11 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
     LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
     {
+        /* The ordinary pass always visits the complete block in instruction
+         * order. Loop unrolling can stop early and pre-indexes its blocks. */
+        if (!state->stop)
+            instr->index = state->next_index++;
+
         if (instr == state->stop)
         {
             state->stopped = true;
@@ -3898,6 +3904,8 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
             case HLSL_IR_LOOP:
                 progress |= copy_propagation_process_loop(ctx, hlsl_ir_loop(instr), state);
+                if (!state->stop)
+                    hlsl_ir_loop(instr)->next_index = state->next_index;
                 break;
 
             case HLSL_IR_SWITCH:
@@ -3921,13 +3929,11 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
 bool hlsl_copy_propagation_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
 {
-    struct copy_propagation_state state = {.scope_count = 1};
+    struct copy_propagation_state state = {.scope_count = 1, .next_index = 1};
     bool progress;
 
     if (ctx->result)
         return false;
-
-    index_instructions(block, 1);
 
     progress = copy_propagation_transform_block(ctx, block, &state);
 
