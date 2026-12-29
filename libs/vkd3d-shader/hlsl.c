@@ -2877,10 +2877,11 @@ static struct hlsl_ir_node *map_instr(const struct clone_instr_map *map, struct 
     if (!src)
         return NULL;
 
-    for (i = 0; i < map->count; ++i)
+    /* Operands usually refer to instructions cloned just before their use. */
+    for (i = map->count; i; --i)
     {
-        if (map->instrs[i].src == src)
-            return map->instrs[i].dst;
+        if (map->instrs[i - 1].src == src)
+            return map->instrs[i - 1].dst;
     }
 
     return src;
