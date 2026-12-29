@@ -10403,22 +10403,21 @@ static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
     return any_progress;
 }
 
+/* Return whether the caller needs to repeat folding. Only changes after
+ * the inner fixed point can expose more work for the next iteration. */
 static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
 {
-    bool progress, any_progress;
+    bool progress;
 
-    any_progress = replace_ir(ctx, fold_redundant_casts, body);
+    replace_ir(ctx, fold_redundant_casts, body);
     do
     {
         progress = simplify_exprs(ctx, body);
         progress |= hlsl_copy_propagation_execute(ctx, body);
         progress |= fold_swizzles(ctx, body, true);
-
-        any_progress |= progress;
     } while (progress);
-    any_progress |= replace_ir(ctx, fold_redundant_casts, body);
 
-    return any_progress;
+    return replace_ir(ctx, fold_redundant_casts, body);
 }
 
 void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
