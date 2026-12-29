@@ -5347,45 +5347,62 @@ static struct hlsl_ir_node *fold_trivial_swizzles(struct hlsl_ctx *ctx,
     return swizzle->val.node;
 }
 
-static bool fold_and_collect_swizzles(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+static bool remove_trivial_conditional_branch(struct hlsl_ir_if *iff)
 {
-    if (instr->type != HLSL_IR_SWIZZLE)
+    struct hlsl_ir_constant *condition;
+
+    if (iff->condition.node->type != HLSL_IR_CONSTANT)
         return false;
-    return replace_instr(ctx, instr, fold_swizzle_chains, context);
+    condition = hlsl_ir_constant(iff->condition.node);
+
+    list_move_before(&iff->node.entry, condition->value.u[0].u ? &iff->then_block.instrs : &iff->else_block.instrs);
+    list_remove(&iff->node.entry);
+    hlsl_free_instr(&iff->node);
+
+    return true;
 }
 
-static bool fold_swizzles(struct hlsl_ctx *ctx, struct hlsl_block *block)
+struct swizzle_pass
 {
-    struct fold_list swizzles = {0};
+    struct fold_list swizzles;
+    struct hlsl_ir_if **branches;
+    size_t count, capacity;
+    bool fold_branches;
+};
+
+static bool fold_and_collect_swizzles(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct swizzle_pass *pass = context;
+
+    if (instr->type == HLSL_IR_SWIZZLE)
+        return replace_instr(ctx, instr, fold_swizzle_chains, &pass->swizzles);
+
+    if (instr->type == HLSL_IR_IF && pass->fold_branches
+            && hlsl_array_reserve(ctx, (void **)&pass->branches, &pass->capacity,
+            pass->count + 1, sizeof(*pass->branches)))
+        pass->branches[pass->count++] = hlsl_ir_if(instr);
+    return false;
+}
+
+static bool fold_swizzles(struct hlsl_ctx *ctx, struct hlsl_block *block, bool fold_branches)
+{
+    struct swizzle_pass pass = {.fold_branches = fold_branches};
     bool progress;
     size_t i;
 
     /* Finish composing chains before removing identity swizzles, including
      * any emitted by the first pass. */
-    progress = hlsl_transform_ir(ctx, fold_and_collect_swizzles, block, &swizzles);
-    for (i = 0; i < swizzles.count && !ctx->result; ++i)
-        progress |= replace_instr(ctx, swizzles.nodes[i], fold_trivial_swizzles, NULL);
-    vkd3d_free(swizzles.nodes);
+    progress = hlsl_transform_ir(ctx, fold_and_collect_swizzles, block, &pass);
+    for (i = 0; i < pass.swizzles.count && !ctx->result; ++i)
+        progress |= replace_instr(ctx, pass.swizzles.nodes[i], fold_trivial_swizzles, NULL);
+    vkd3d_free(pass.swizzles.nodes);
+
+    /* Swizzle folding may expose constant conditions. Visit nested branches
+     * before their parents, which may discard an entire subtree. */
+    for (i = 0; i < pass.count && !ctx->result; ++i)
+        progress |= remove_trivial_conditional_branch(pass.branches[i]);
+    vkd3d_free(pass.branches);
     return progress;
-}
-
-static bool remove_trivial_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
-{
-    struct hlsl_ir_constant *condition;
-    struct hlsl_ir_if *iff;
-
-    if (instr->type != HLSL_IR_IF)
-        return false;
-    iff = hlsl_ir_if(instr);
-    if (iff->condition.node->type != HLSL_IR_CONSTANT)
-        return false;
-    condition = hlsl_ir_constant(iff->condition.node);
-
-    list_move_before(&instr->entry, condition->value.u[0].u ? &iff->then_block.instrs : &iff->else_block.instrs);
-    list_remove(&instr->entry);
-    hlsl_free_instr(instr);
-
-    return true;
 }
 
 static bool is_conditional_block_simple(const struct hlsl_block *cond_block)
@@ -10395,8 +10412,7 @@ static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *bod
     {
         progress = simplify_exprs(ctx, body);
         progress |= hlsl_copy_propagation_execute(ctx, body);
-        progress |= fold_swizzles(ctx, body);
-        progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, body, NULL);
+        progress |= fold_swizzles(ctx, body, true);
 
         any_progress |= progress;
     } while (progress);
@@ -15905,8 +15921,7 @@ static void loop_unrolling_simplify(struct hlsl_ctx *ctx, struct hlsl_block *blo
         current_index = index_instructions(block, *index);
         progress |= copy_propagation_transform_block(ctx, block, state);
 
-        progress |= fold_swizzles(ctx, block);
-        progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, block, NULL);
+        progress |= fold_swizzles(ctx, block, true);
     } while (progress);
 
     *index = current_index;
@@ -17102,7 +17117,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
         progress = vectorize_exprs(ctx, body);
         compute_liveness(ctx, body);
         progress |= hlsl_transform_ir(ctx, dce, body, NULL);
-        progress |= fold_swizzles(ctx, body);
+        progress |= fold_swizzles(ctx, body, false);
         progress |= vectorize_stores(ctx, body);
     } while (progress);
 
