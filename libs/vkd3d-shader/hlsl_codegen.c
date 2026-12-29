@@ -10352,22 +10352,15 @@ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
     return NULL;
 }
 
-static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
+struct hlsl_expr_pass
 {
-    static const struct
-    {
-        enum hlsl_ir_node_type type;
-        PFN_replace_func func;
-    }
-    passes[] =
-    {
-        {HLSL_IR_EXPR,    hlsl_fold_constant_exprs},
-        {HLSL_IR_EXPR,    hlsl_fold_binary_exprs},
-        {HLSL_IR_EXPR,    fold_unary_identities},
-        {HLSL_IR_EXPR,    fold_conditional_identities},
-        {HLSL_IR_EXPR,    hlsl_fold_constant_identities},
-        {HLSL_IR_SWIZZLE, hlsl_fold_constant_swizzles},
-    };
+    enum hlsl_ir_node_type type;
+    PFN_replace_func func;
+};
+
+static bool run_expr_passes(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        const struct hlsl_expr_pass *passes, size_t pass_count, bool repeat)
+{
     struct fold_list current = {0}, next = {0}, tmp;
     bool progress, any_progress = false;
     size_t i, j;
@@ -10379,28 +10372,47 @@ static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
     do
     {
         progress = false;
-        for (i = 0; i < ARRAY_SIZE(passes) && !ctx->result; ++i)
+        for (i = 0; i < pass_count && !ctx->result; ++i)
         {
+            struct fold_list *out = repeat || i + 1 < pass_count ? &next : NULL;
+
+            if (!passes[i].func)
+                continue;
             next.count = 0;
             for (j = 0; j < current.count && !ctx->result; ++j)
             {
                 struct hlsl_ir_node *instr = current.nodes[j];
 
                 if (instr->type == passes[i].type)
-                    progress |= replace_instr(ctx, instr, passes[i].func, &next);
-                else
-                    collect_fold_node(ctx, instr, &next);
+                    progress |= replace_instr(ctx, instr, passes[i].func, out);
+                else if (out)
+                    collect_fold_node(ctx, instr, out);
             }
             tmp = current;
             current = next;
             next = tmp;
         }
         any_progress |= progress;
-    } while (progress && !ctx->result);
+    } while (repeat && progress && !ctx->result);
 
     vkd3d_free(current.nodes);
     vkd3d_free(next.nodes);
     return any_progress;
+}
+
+static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
+{
+    static const struct hlsl_expr_pass passes[] =
+    {
+        {HLSL_IR_EXPR,    hlsl_fold_constant_exprs},
+        {HLSL_IR_EXPR,    hlsl_fold_binary_exprs},
+        {HLSL_IR_EXPR,    fold_unary_identities},
+        {HLSL_IR_EXPR,    fold_conditional_identities},
+        {HLSL_IR_EXPR,    hlsl_fold_constant_identities},
+        {HLSL_IR_SWIZZLE, hlsl_fold_constant_swizzles},
+    };
+
+    return run_expr_passes(ctx, block, passes, ARRAY_SIZE(passes), true);
 }
 
 /* Return whether the caller needs to repeat folding. Only changes after
@@ -10422,6 +10434,16 @@ static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *bod
 
 void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
 {
+    const struct hlsl_expr_pass lowering[] =
+    {
+        {HLSL_IR_EXPR, lower_narrowing_casts},
+        {HLSL_IR_EXPR, lower_int_dot},
+        {HLSL_IR_EXPR, hlsl_version_ge(ctx, 4, 0) ? lower_int_modulus_sm4 : NULL},
+        {HLSL_IR_EXPR, hlsl_version_ge(ctx, 4, 0) ? lower_int_division_sm4 : NULL},
+        {HLSL_IR_EXPR, lower_int_abs},
+        {HLSL_IR_EXPR, lower_casts_to_bool},
+        {HLSL_IR_EXPR, lower_float_modulus},
+    };
     bool progress;
 
     replace_ir(ctx, lower_complex_casts, body);
@@ -10431,16 +10453,7 @@ void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
     while (replace_ir(ctx, fold_redundant_casts, body));
     split_copies(ctx, body);
 
-    replace_ir(ctx, lower_narrowing_casts, body);
-    replace_ir(ctx, lower_int_dot, body);
-    if (hlsl_version_ge(ctx, 4, 0))
-    {
-        replace_ir(ctx, lower_int_modulus_sm4, body);
-        replace_ir(ctx, lower_int_division_sm4, body);
-    }
-    replace_ir(ctx, lower_int_abs, body);
-    replace_ir(ctx, lower_casts_to_bool, body);
-    replace_ir(ctx, lower_float_modulus, body);
+    run_expr_passes(ctx, body, lowering, ARRAY_SIZE(lowering), false);
 
     do
     {
