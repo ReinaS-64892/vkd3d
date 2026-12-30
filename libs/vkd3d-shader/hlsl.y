@@ -7907,6 +7907,7 @@ buffer_type:
 
 declaration_statement_list:
       %empty
+    | declaration_statement_list ';'
     | declaration_statement_list declaration_statement
         {
             destroy_block($2);

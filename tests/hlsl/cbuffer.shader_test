@@ -1,3 +1,23 @@
+% Empty declarations after macro expansion
+[pixel shader]
+#define OPTIONAL_FIELD(name)
+cbuffer Constants : register(b0)
+{
+    OPTIONAL_FIELD(unused);
+    float4 color;
+    OPTIONAL_FIELD(another);
+};
+
+float4 main() : sv_target
+{
+    return color;
+}
+
+[test]
+uniform 0 float4 1.0 2.0 3.0 4.0
+draw quad
+probe (0, 0) rgba (1.0, 2.0, 3.0, 4.0)
+
 % Uppercase register set names
 [pixel shader]
 cbuffer Constants : register(B1)
