@@ -1,0 +1,55 @@
+[require]
+shader model >= 5.0
+tessellation-shader
+
+% SV_InstanceID is ordinary control point data after the vertex stage.
+[hull-shader]
+struct Point
+{
+    float4 p : INTERNALTESSPOS;
+    nointerpolation uint id : SV_InstanceID;
+};
+
+struct Factors
+{
+    float edge[3] : SV_TessFactor;
+    float inside : SV_InsideTessFactor;
+};
+
+Factors factors(InputPatch<Point, 3> patch)
+{
+    Factors f;
+    f.edge[0] = f.edge[1] = f.edge[2] = f.inside = 2;
+    return f;
+}
+
+[domain("tri")]
+[partitioning("fractional_odd")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("factors")]
+Point main(InputPatch<Point, 3> input, uint i : SV_OutputControlPointID)
+{
+    return input[i];
+}
+
+[domain-shader]
+struct Point
+{
+    float4 p : INTERNALTESSPOS;
+    nointerpolation uint id : SV_InstanceID;
+};
+
+struct Factors
+{
+    float edge[3] : SV_TessFactor;
+    float inside : SV_InsideTessFactor;
+};
+
+[domain("tri")]
+void main(Factors f, const OutputPatch<Point, 3> patch, float3 bary : SV_DomainLocation,
+        out float4 p : SV_Position, out nointerpolation uint id : SV_InstanceID)
+{
+    p = bary.x * patch[0].p + bary.y * patch[1].p + bary.z * patch[2].p;
+    id = patch[0].id;
+}
