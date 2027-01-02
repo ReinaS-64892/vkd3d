@@ -536,6 +536,9 @@ struct hlsl_ir_var
     /* Pointer to the temp copy of the variable, in case it is uniform. */
     struct hlsl_ir_var *temp_copy;
 
+    /* Innermost active definition during copy propagation. */
+    struct copy_propagation_var_def *copy_def;
+
     /* A dynamic array containing the state block on the variable's declaration, if any.
      * An array variable may contain multiple state blocks.
      * A technique pass will always contain one.

@@ -1001,25 +1001,55 @@ static bool hlsl_transform_ir_once(struct hlsl_ctx *ctx,
 
 typedef struct hlsl_ir_node *(*PFN_replace_func)(struct hlsl_ctx *, struct hlsl_ir_node *, struct hlsl_block *);
 
-static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+struct fold_list
+{
+    struct hlsl_ir_node **nodes;
+    size_t count, capacity;
+};
+
+static bool collect_fold_node(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct fold_list *list = context;
+
+    if (instr->type != HLSL_IR_EXPR && instr->type != HLSL_IR_SWIZZLE)
+        return false;
+
+    if (hlsl_array_reserve(ctx, (void **)&list->nodes, &list->capacity, list->count + 1, sizeof(*list->nodes)))
+        list->nodes[list->count++] = instr;
+    return false;
+}
+
+static bool replace_instr(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr,
+        PFN_replace_func func, struct fold_list *next)
 {
     struct hlsl_ir_node *replacement;
-    PFN_replace_func func = context;
     struct hlsl_block block;
 
     hlsl_block_init(&block);
     if ((replacement = func(ctx, instr, &block)))
     {
+        if (next)
+            hlsl_transform_ir(ctx, collect_fold_node, &block, next);
         list_move_before(&instr->entry, &block.instrs);
         if (replacement != instr)
+        {
             hlsl_replace_node(instr, replacement);
-        return true;
+            return true;
+        }
     }
     else
     {
         hlsl_block_cleanup(&block);
-        return false;
     }
+
+    if (next)
+        collect_fold_node(ctx, instr, next);
+    return !!replacement;
+}
+
+static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    return replace_instr(ctx, instr, context, NULL);
 }
 
 /* Specific form of transform_ir() for passes which replace a single instruction
@@ -2788,92 +2818,87 @@ static bool dse_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
 
 struct copy_propagation_value
 {
-    unsigned int timestamp;
+    unsigned int timestamp, component;
     /* If node is NULL, the value was dynamically written and thus, it is unknown.*/
     struct hlsl_ir_node *node;
-    unsigned int component;
 };
 
 struct copy_propagation_component_trace
 {
-    struct copy_propagation_value *records;
-    size_t record_count, record_capacity;
+    /* Most components only have a single write in a scope. */
+    size_t count;
+    union
+    {
+        struct copy_propagation_value single;
+        struct
+        {
+            struct copy_propagation_value *records;
+            size_t capacity;
+        } array;
+    } u;
 };
 
+/* Definitions form two stacks: one per variable for lookup, and one per
+ * propagation state for unwinding a scope without scanning other variables. */
 struct copy_propagation_var_def
 {
-    struct rb_entry entry;
+    struct copy_propagation_var_def *outer, *previous;
     struct hlsl_ir_var *var;
+    const struct copy_propagation_state *state;
+    unsigned int depth, component_count;
     struct copy_propagation_component_trace traces[];
 };
 
 struct copy_propagation_state
 {
-    struct rb_tree *scope_var_defs;
-    size_t scope_count, scopes_capacity;
+    struct copy_propagation_var_def *defs;
+    unsigned int scope_count;
+    unsigned int next_index;
     struct hlsl_ir_node *stop;
     bool stopped;
 };
 
-static int copy_propagation_var_def_compare(const void *key, const struct rb_entry *entry)
+static void copy_propagation_pop_scope(struct copy_propagation_state *state)
 {
-    struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-
-    return vkd3d_ptr_compare(key, var_def->var);
-}
-
-static void copy_propagation_var_def_destroy(struct rb_entry *entry, void *context)
-{
-    struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-    unsigned int component_count = hlsl_type_component_count(var_def->var->data_type);
+    struct copy_propagation_var_def *def;
     unsigned int i;
 
-    for (i = 0; i < component_count; ++i)
-        vkd3d_free(var_def->traces[i].records);
-    vkd3d_free(var_def);
-}
-
-static size_t copy_propagation_push_scope(struct copy_propagation_state *state, struct hlsl_ctx *ctx)
-{
-    if (!(hlsl_array_reserve(ctx, (void **)&state->scope_var_defs, &state->scopes_capacity,
-            state->scope_count + 1, sizeof(*state->scope_var_defs))))
-        return false;
-
-    rb_init(&state->scope_var_defs[state->scope_count++], copy_propagation_var_def_compare);
-
-    return state->scope_count;
-}
-
-static size_t copy_propagation_pop_scope(struct copy_propagation_state *state)
-{
-    rb_destroy(&state->scope_var_defs[--state->scope_count], copy_propagation_var_def_destroy, NULL);
-
-    return state->scope_count;
-}
-
-static bool copy_propagation_state_init(struct copy_propagation_state *state, struct hlsl_ctx *ctx)
-{
-    memset(state, 0, sizeof(*state));
-
-    return copy_propagation_push_scope(state, ctx);
+    while ((def = state->defs) && def->depth == state->scope_count)
+    {
+        VKD3D_ASSERT(def->var->copy_def == def);
+        def->var->copy_def = def->outer;
+        state->defs = def->previous;
+        for (i = 0; i < def->component_count; ++i)
+        {
+            if (def->traces[i].count > 1)
+                vkd3d_free(def->traces[i].u.array.records);
+        }
+        vkd3d_free(def);
+    }
+    --state->scope_count;
 }
 
 static void copy_propagation_state_destroy(struct copy_propagation_state *state)
 {
-    while (copy_propagation_pop_scope(state));
+    while (state->scope_count)
+        copy_propagation_pop_scope(state);
+}
 
-    vkd3d_free(state->scope_var_defs);
+static struct copy_propagation_value *copy_propagation_records(struct copy_propagation_component_trace *trace)
+{
+    return trace->count > 1 ? trace->u.array.records : &trace->u.single;
 }
 
 static struct copy_propagation_value *copy_propagation_get_value_at_time(
         struct copy_propagation_component_trace *trace, unsigned int time)
 {
-    int r;
+    struct copy_propagation_value *records = copy_propagation_records(trace);
+    size_t i;
 
-    for (r = trace->record_count - 1; r >= 0; --r)
+    for (i = trace->count; i; --i)
     {
-        if (trace->records[r].timestamp < time)
-            return &trace->records[r];
+        if (records[i - 1].timestamp < time)
+            return &records[i - 1];
     }
 
     return NULL;
@@ -2882,27 +2907,14 @@ static struct copy_propagation_value *copy_propagation_get_value_at_time(
 static struct copy_propagation_value *copy_propagation_get_value(const struct copy_propagation_state *state,
         const struct hlsl_ir_var *var, unsigned int component, unsigned int time)
 {
-    for (size_t i = state->scope_count - 1; i < state->scope_count; i--)
+    struct copy_propagation_var_def *def;
+    struct copy_propagation_value *value;
+
+    for (def = var->copy_def; def && def->state == state; def = def->outer)
     {
-        struct rb_tree *tree = &state->scope_var_defs[i];
-        struct rb_entry *entry = rb_get(tree, var);
-        if (entry)
-        {
-            struct copy_propagation_var_def *var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-            unsigned int component_count = hlsl_type_component_count(var->data_type);
-            struct copy_propagation_value *value;
-
-            VKD3D_ASSERT(component < component_count);
-            value = copy_propagation_get_value_at_time(&var_def->traces[component], time);
-
-            if (!value)
-                continue;
-
-            if (value->node)
-                return value;
-            else
-                return NULL;
-        }
+        VKD3D_ASSERT(component < def->component_count);
+        if ((value = copy_propagation_get_value_at_time(&def->traces[component], time)))
+            return value->node ? value : NULL;
     }
 
     return NULL;
@@ -2912,16 +2924,12 @@ static struct copy_propagation_value *copy_propagation_get_value(const struct co
 static bool copy_propagation_is_written_between(const struct copy_propagation_state *state,
         const struct hlsl_ir_var *var, unsigned int component, unsigned int start, unsigned int end)
 {
-    for (size_t i = state->scope_count - 1; i < state->scope_count; i--)
-    {
-        struct rb_entry *entry = rb_get(&state->scope_var_defs[i], var);
-        struct copy_propagation_var_def *var_def;
-        struct copy_propagation_value *value;
+    struct copy_propagation_var_def *def;
+    struct copy_propagation_value *value;
 
-        if (!entry)
-            continue;
-        var_def = RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
-        if ((value = copy_propagation_get_value_at_time(&var_def->traces[component], end)))
+    for (def = var->copy_def; def && def->state == state; def = def->outer)
+    {
+        if ((value = copy_propagation_get_value_at_time(&def->traces[component], end)))
             return value->timestamp > start;
     }
 
@@ -2931,22 +2939,23 @@ static bool copy_propagation_is_written_between(const struct copy_propagation_st
 static struct copy_propagation_var_def *copy_propagation_create_var_def(struct hlsl_ctx *ctx,
         struct copy_propagation_state *state, struct hlsl_ir_var *var)
 {
-    struct rb_tree *tree = &state->scope_var_defs[state->scope_count - 1];
-    struct rb_entry *entry = rb_get(tree, var);
-    struct copy_propagation_var_def *var_def;
-    unsigned int component_count = hlsl_type_component_count(var->data_type);
-    int res;
+    struct copy_propagation_var_def *var_def = var->copy_def;
+    unsigned int component_count;
 
-    if (entry)
-        return RB_ENTRY_VALUE(entry, struct copy_propagation_var_def, entry);
+    if (var_def && var_def->state == state && var_def->depth == state->scope_count)
+        return var_def;
 
+    component_count = hlsl_type_component_count(var->data_type);
     if (!(var_def = hlsl_alloc(ctx, offsetof(struct copy_propagation_var_def, traces[component_count]))))
         return NULL;
 
     var_def->var = var;
-
-    res = rb_put(tree, var, &var_def->entry);
-    VKD3D_ASSERT(!res);
+    var_def->component_count = component_count;
+    var_def->depth = state->scope_count;
+    var_def->state = state;
+    var_def->outer = var->copy_def;
+    var_def->previous = state->defs;
+    state->defs = var->copy_def = var_def;
 
     return var_def;
 }
@@ -2955,17 +2964,34 @@ static void copy_propagation_trace_record_value(struct hlsl_ctx *ctx,
         struct copy_propagation_component_trace *trace, struct hlsl_ir_node *node,
         unsigned int component, unsigned int time)
 {
-    VKD3D_ASSERT(!trace->record_count || trace->records[trace->record_count - 1].timestamp < time);
+    struct copy_propagation_value *record;
 
-    if (!hlsl_array_reserve(ctx, (void **)&trace->records, &trace->record_capacity,
-            trace->record_count + 1, sizeof(trace->records[0])))
-        return;
+    VKD3D_ASSERT(!trace->count || copy_propagation_records(trace)[trace->count - 1].timestamp < time);
 
-    trace->records[trace->record_count].timestamp = time;
-    trace->records[trace->record_count].node = node;
-    trace->records[trace->record_count].component = component;
+    if (!trace->count)
+        record = &trace->u.single;
+    else
+    {
+        if (trace->count == 1)
+        {
+            struct copy_propagation_value *records;
 
-    ++trace->record_count;
+            if (!(records = hlsl_alloc(ctx, 2 * sizeof(*records))))
+                return;
+            records[0] = trace->u.single;
+            trace->u.array.records = records;
+            trace->u.array.capacity = 2;
+        }
+        else if (!hlsl_array_reserve(ctx, (void **)&trace->u.array.records, &trace->u.array.capacity,
+                trace->count + 1, sizeof(*record)))
+            return;
+        record = &trace->u.array.records[trace->count];
+    }
+
+    record->timestamp = time;
+    record->node = node;
+    record->component = component;
+    ++trace->count;
 }
 
 static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct copy_propagation_var_def *var_def,
@@ -2973,7 +2999,8 @@ static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct co
 {
     unsigned i;
 
-    TRACE_(copyprop)("Invalidate variable %s[%u]%s.\n", var_def->var->name, comp, debug_hlsl_writemask(writemask));
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Invalidate variable %s[%u]%s.\n", var_def->var->name, comp, debug_hlsl_writemask(writemask));
 
     VKD3D_ASSERT(writemask);
     for (i = 0; i < 4; ++i)
@@ -2983,9 +3010,9 @@ static void copy_propagation_invalidate_variable(struct hlsl_ctx *ctx, struct co
             struct copy_propagation_component_trace *trace = &var_def->traces[comp + i];
 
             /* Don't add an invalidate record if it is already present. */
-            if (trace->record_count && trace->records[trace->record_count - 1].timestamp == time)
+            if (trace->count && copy_propagation_records(trace)[trace->count - 1].timestamp == time)
             {
-                VKD3D_ASSERT(!trace->records[trace->record_count - 1].node);
+                VKD3D_ASSERT(!copy_propagation_records(trace)[trace->count - 1].node);
                 continue;
             }
 
@@ -3071,8 +3098,9 @@ static void copy_propagation_set_value(struct hlsl_ctx *ctx, struct copy_propaga
         {
             struct copy_propagation_component_trace *trace = &var_def->traces[comp + i];
 
-            TRACE_(copyprop)("Variable %s[%u] is written by instruction %p%s.\n",
-                    var_def->var->name, comp + i, instr, debug_hlsl_writemask(1u << i));
+            if (TRACE_ON_(copyprop))
+                TRACE_(copyprop)("Variable %s[%u] is written by instruction %p%s.\n",
+                        var_def->var->name, comp + i, instr, debug_hlsl_writemask(1u << i));
 
             copy_propagation_trace_record_value(ctx, trace, instr, j++, time);
         }
@@ -3081,18 +3109,15 @@ static void copy_propagation_set_value(struct hlsl_ctx *ctx, struct copy_propaga
 
 static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
         const struct copy_propagation_state *state, const struct hlsl_ir_load *load,
-        uint32_t swizzle, struct hlsl_ir_node *instr)
+        uint32_t swizzle, struct hlsl_ir_node *instr, unsigned int start, unsigned int count)
 {
     const unsigned int instr_component_count = hlsl_type_component_count(instr->data_type);
     const struct hlsl_deref *deref = &load->src;
     const struct hlsl_ir_var *var = deref->var;
     struct hlsl_ir_node *new_instr = NULL;
     unsigned int time = load->node.index;
-    unsigned int start, count, i;
+    unsigned int i;
     uint32_t ret_swizzle = 0;
-
-    if (!hlsl_component_index_range_from_deref(ctx, deref, &start, &count))
-        return false;
 
     for (i = 0; i < instr_component_count; ++i)
     {
@@ -3108,16 +3133,18 @@ static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
         }
         else if (new_instr != value->node)
         {
-            TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
-                    var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count));
+            if (TRACE_ON_(copyprop))
+                TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
+                        var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count));
             return false;
         }
         hlsl_swizzle_set_component(&ret_swizzle, i, value->component);
     }
 
-    TRACE_(copyprop)("Load from %s[%u-%u]%s propagated as instruction %p%s.\n",
-            var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count),
-            new_instr, debug_hlsl_swizzle(ret_swizzle, instr_component_count));
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Load from %s[%u-%u]%s propagated as instruction %p%s.\n",
+                var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count),
+                new_instr, debug_hlsl_swizzle(ret_swizzle, instr_component_count));
 
     if (new_instr->data_type->class == HLSL_CLASS_SCALAR || new_instr->data_type->class == HLSL_CLASS_VECTOR)
     {
@@ -3135,18 +3162,15 @@ static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
 
 static bool copy_propagation_replace_with_constant_vector(struct hlsl_ctx *ctx,
         const struct copy_propagation_state *state, const struct hlsl_ir_load *load,
-        uint32_t swizzle, struct hlsl_ir_node *instr)
+        uint32_t swizzle, struct hlsl_ir_node *instr, unsigned int start, unsigned int count)
 {
     const unsigned int instr_component_count = hlsl_type_component_count(instr->data_type);
     const struct hlsl_deref *deref = &load->src;
     const struct hlsl_ir_var *var = deref->var;
     struct hlsl_constant_value values = {0};
     unsigned int time = load->node.index;
-    unsigned int start, count, i;
+    unsigned int i;
     struct hlsl_ir_node *cons;
-
-    if (!hlsl_component_index_range_from_deref(ctx, deref, &start, &count))
-        return false;
 
     for (i = 0; i < instr_component_count; ++i)
     {
@@ -3163,8 +3187,9 @@ static bool copy_propagation_replace_with_constant_vector(struct hlsl_ctx *ctx,
         return false;
     list_add_before(&instr->entry, &cons->entry);
 
-    TRACE_(copyprop)("Load from %s[%u-%u]%s turned into a constant %p.\n",
-            var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count), cons);
+    if (TRACE_ON_(copyprop))
+        TRACE_(copyprop)("Load from %s[%u-%u]%s turned into a constant %p.\n",
+                var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count), cons);
 
     hlsl_replace_node(instr, cons);
     return true;
@@ -3494,6 +3519,20 @@ done:
     return success;
 }
 
+static bool copy_propagation_replace_load(struct hlsl_ctx *ctx, const struct copy_propagation_state *state,
+        const struct hlsl_ir_load *load, uint32_t swizzle, struct hlsl_ir_node *instr)
+{
+    unsigned int start, count;
+
+    /* Only a dynamically indexed load can be replaced with another dereference.
+     * For a constant path both propagation strategies use the same range. */
+    if (!hlsl_component_index_range_from_deref(ctx, &load->src, &start, &count))
+        return copy_propagation_replace_with_deref(ctx, state, load, swizzle, instr);
+
+    return copy_propagation_replace_with_constant_vector(ctx, state, load, swizzle, instr, start, count)
+            || copy_propagation_replace_with_single_instr(ctx, state, load, swizzle, instr, start, count);
+}
+
 static bool copy_propagation_transform_load(struct hlsl_ctx *ctx,
         struct hlsl_ir_load *load, struct copy_propagation_state *state)
 {
@@ -3543,16 +3582,7 @@ static bool copy_propagation_transform_load(struct hlsl_ctx *ctx,
             vkd3d_unreachable();
     }
 
-    if (copy_propagation_replace_with_constant_vector(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    if (copy_propagation_replace_with_single_instr(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    if (copy_propagation_replace_with_deref(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node))
-        return true;
-
-    return false;
+    return copy_propagation_replace_load(ctx, state, load, HLSL_SWIZZLE(X, Y, Z, W), &load->node);
 }
 
 static bool copy_propagation_transform_swizzle(struct hlsl_ctx *ctx,
@@ -3564,16 +3594,7 @@ static bool copy_propagation_transform_swizzle(struct hlsl_ctx *ctx,
         return false;
     load = hlsl_ir_load(swizzle->val.node);
 
-    if (copy_propagation_replace_with_constant_vector(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    if (copy_propagation_replace_with_single_instr(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    if (copy_propagation_replace_with_deref(ctx, state, load, swizzle->u.vector, &swizzle->node))
-        return true;
-
-    return false;
+    return copy_propagation_replace_load(ctx, state, load, swizzle->u.vector, &swizzle->node);
 }
 
 static bool copy_propagation_transform_object_load(struct hlsl_ctx *ctx,
@@ -3756,15 +3777,13 @@ static bool copy_propagation_process_if(struct hlsl_ctx *ctx, struct hlsl_ir_if 
 {
     bool progress = false;
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &iff->then_block, state);
     if (state->stopped)
         return progress;
     copy_propagation_pop_scope(state);
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &iff->else_block, state);
     if (state->stopped)
         return progress;
@@ -3799,16 +3818,14 @@ static bool copy_propagation_process_loop(struct hlsl_ctx *ctx, struct hlsl_ir_l
     copy_propagation_invalidate_from_block(ctx, state, &loop->body, loop->node.index);
     copy_propagation_invalidate_from_block(ctx, state, &loop->iter, loop->node.index);
 
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &loop->body, state);
     if (state->stopped)
         return progress;
     copy_propagation_pop_scope(state);
 
     /* The existence of 'continue' means this can't be in the same scope. */
-    if (!copy_propagation_push_scope(state, ctx))
-        return false;
+    ++state->scope_count;
     progress |= copy_propagation_transform_block(ctx, &loop->iter, state);
     if (state->stopped)
         return progress;
@@ -3825,8 +3842,7 @@ static bool copy_propagation_process_switch(struct hlsl_ctx *ctx, struct hlsl_ir
 
     LIST_FOR_EACH_ENTRY(c, &s->cases, struct hlsl_ir_switch_case, entry)
     {
-        if (!copy_propagation_push_scope(state, ctx))
-            return false;
+        ++state->scope_count;
         progress |= copy_propagation_transform_block(ctx, &c->body, state);
         if (state->stopped)
             return progress;
@@ -3849,6 +3865,11 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
     LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
     {
+        /* The ordinary pass always visits the complete block in instruction
+         * order. Loop unrolling can stop early and pre-indexes its blocks. */
+        if (!state->stop)
+            instr->index = state->next_index++;
+
         if (instr == state->stop)
         {
             state->stopped = true;
@@ -3883,6 +3904,8 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
             case HLSL_IR_LOOP:
                 progress |= copy_propagation_process_loop(ctx, hlsl_ir_loop(instr), state);
+                if (!state->stop)
+                    hlsl_ir_loop(instr)->next_index = state->next_index;
                 break;
 
             case HLSL_IR_SWITCH:
@@ -3906,15 +3929,10 @@ static bool copy_propagation_transform_block(struct hlsl_ctx *ctx, struct hlsl_b
 
 bool hlsl_copy_propagation_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
 {
-    struct copy_propagation_state state;
+    struct copy_propagation_state state = {.scope_count = 1, .next_index = 1};
     bool progress;
 
     if (ctx->result)
-        return false;
-
-    index_instructions(block, 1);
-
-    if (!copy_propagation_state_init(&state, ctx))
         return false;
 
     progress = copy_propagation_transform_block(ctx, block, &state);
@@ -3931,6 +3949,13 @@ enum validation_result
     DEREF_VALIDATION_NOT_CONSTANT,
 };
 
+/* Keep candidate groups in creation order within each bucket. Use one-based
+ * indices since growing the group array may move it. */
+struct vectorize_bucket
+{
+    size_t first, last;
+};
+
 struct vectorize_exprs_state
 {
     struct vectorizable_exprs_group
@@ -3938,7 +3963,9 @@ struct vectorize_exprs_state
         struct hlsl_block *block;
         struct hlsl_ir_expr *exprs[4];
         uint8_t expr_count, component_count;
+        size_t next;
     } *groups;
+    struct vectorize_bucket buckets[128];
     size_t count, capacity;
 };
 
@@ -4078,15 +4105,17 @@ static bool is_op_elementwise(enum hlsl_ir_expr_op op)
 static void record_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_expr *expr, struct vectorize_exprs_state *state)
 {
+    struct vectorize_bucket *bucket = &state->buckets[(((uintptr_t)block >> 4) ^ expr->op) % ARRAY_SIZE(state->buckets)];
+
     if (expr->node.data_type->class > HLSL_CLASS_VECTOR)
         return;
 
     if (!is_op_elementwise(expr->op))
         return;
 
-    for (size_t i = 0; i < state->count; ++i)
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
     {
-        struct vectorizable_exprs_group *group = &state->groups[i];
+        struct vectorizable_exprs_group *group = &state->groups[i - 1];
         struct hlsl_ir_expr *other = group->exprs[0];
 
         /* These are SSA instructions, which means they have the same value
@@ -4111,7 +4140,12 @@ static void record_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_block *bl
     state->groups[state->count].exprs[0] = expr;
     state->groups[state->count].expr_count = 1;
     state->groups[state->count].component_count = expr->node.data_type->e.numeric.dimx;
-    ++state->count;
+    state->groups[state->count].next = 0;
+    if (bucket->last)
+        state->groups[bucket->last - 1].next = state->count + 1;
+    else
+        bucket->first = state->count + 1;
+    bucket->last = ++state->count;
 }
 
 static void find_vectorizable_expr_groups(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -4445,7 +4479,9 @@ struct vectorize_stores_state
         uint8_t writemasks[4];
         uint8_t store_count;
         bool dirty;
+        size_t next;
     } *groups;
+    struct vectorize_bucket buckets[128];
     size_t count, capacity;
 };
 
@@ -4493,9 +4529,26 @@ static bool can_vectorize_store(struct hlsl_ctx *ctx, struct hlsl_ir_store *stor
     return true;
 }
 
+static struct vectorize_bucket *get_store_bucket(struct vectorize_stores_state *state, struct hlsl_ir_var *var)
+{
+    return &state->buckets[((uintptr_t)var >> 4) % ARRAY_SIZE(state->buckets)];
+}
+
+static void mark_store_groups_dirty(struct vectorize_stores_state *state, struct hlsl_ir_var *var)
+{
+    struct vectorize_bucket *bucket = get_store_bucket(state, var);
+
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
+    {
+        if (state->groups[i - 1].stores[0]->lhs.var == var)
+            state->groups[i - 1].dirty = true;
+    }
+}
+
 static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *block,
         struct hlsl_ir_store *store, struct vectorize_stores_state *state)
 {
+    struct vectorize_bucket *bucket = get_store_bucket(state, store->lhs.var);
     unsigned int path_len;
     uint8_t writemask;
 
@@ -4509,17 +4562,13 @@ static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *b
          * vectorizable.)
          * We could be more granular, but we'll defer that until it comes
          * up in practice. */
-        for (size_t i = 0; i < state->count; ++i)
-        {
-            if (state->groups[i].stores[0]->lhs.var == store->lhs.var)
-                state->groups[i].dirty = true;
-        }
+        mark_store_groups_dirty(state, store->lhs.var);
         return;
     }
 
-    for (size_t i = 0; i < state->count; ++i)
+    for (size_t i = bucket->first; i; i = state->groups[i - 1].next)
     {
-        struct vectorizable_stores_group *group = &state->groups[i];
+        struct vectorizable_stores_group *group = &state->groups[i - 1];
         struct hlsl_ir_store *other = group->stores[0];
 
         if (group->dirty)
@@ -4584,17 +4633,12 @@ static void record_vectorizable_store(struct hlsl_ctx *ctx, struct hlsl_block *b
     state->groups[state->count].writemasks[0] = writemask;
     state->groups[state->count].store_count = 1;
     state->groups[state->count].dirty = false;
-    ++state->count;
-}
-
-static void mark_store_groups_dirty(struct hlsl_ctx *ctx,
-        struct vectorize_stores_state *state, struct hlsl_ir_var *var)
-{
-    for (unsigned int i = 0; i < state->count; ++i)
-    {
-        if (state->groups[i].stores[0]->lhs.var == var)
-            state->groups[i].dirty = true;
-    }
+    state->groups[state->count].next = 0;
+    if (bucket->last)
+        state->groups[bucket->last - 1].next = state->count + 1;
+    else
+        bucket->first = state->count + 1;
+    bucket->last = ++state->count;
 }
 
 static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_block *block,
@@ -4616,7 +4660,7 @@ static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_blo
              * would be incorrect.
              * Therefore invalidate all stores to this variable. As above, we
              * could be more granular if necessary. */
-            mark_store_groups_dirty(ctx, state, hlsl_ir_load(instr)->src.var);
+            mark_store_groups_dirty(state, hlsl_ir_load(instr)->src.var);
         }
         else if (instr->type == HLSL_IR_INTERLOCKED)
         {
@@ -4624,7 +4668,7 @@ static void find_vectorizable_store_groups(struct hlsl_ctx *ctx, struct hlsl_blo
              * and it is at the same time both a store and a load, thus, we
              * should also mark all stores to this variable as dirty once we
              * find one.*/
-            mark_store_groups_dirty(ctx, state, hlsl_ir_interlocked(instr)->dst.var);
+            mark_store_groups_dirty(state, hlsl_ir_interlocked(instr)->dst.var);
         }
         else if (instr->type == HLSL_IR_IF)
         {
@@ -5325,23 +5369,62 @@ static struct hlsl_ir_node *fold_trivial_swizzles(struct hlsl_ctx *ctx,
     return swizzle->val.node;
 }
 
-static bool remove_trivial_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+static bool remove_trivial_conditional_branch(struct hlsl_ir_if *iff)
 {
     struct hlsl_ir_constant *condition;
-    struct hlsl_ir_if *iff;
 
-    if (instr->type != HLSL_IR_IF)
-        return false;
-    iff = hlsl_ir_if(instr);
     if (iff->condition.node->type != HLSL_IR_CONSTANT)
         return false;
     condition = hlsl_ir_constant(iff->condition.node);
 
-    list_move_before(&instr->entry, condition->value.u[0].u ? &iff->then_block.instrs : &iff->else_block.instrs);
-    list_remove(&instr->entry);
-    hlsl_free_instr(instr);
+    list_move_before(&iff->node.entry, condition->value.u[0].u ? &iff->then_block.instrs : &iff->else_block.instrs);
+    list_remove(&iff->node.entry);
+    hlsl_free_instr(&iff->node);
 
     return true;
+}
+
+struct swizzle_pass
+{
+    struct fold_list swizzles;
+    struct hlsl_ir_if **branches;
+    size_t count, capacity;
+    bool fold_branches;
+};
+
+static bool fold_and_collect_swizzles(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct swizzle_pass *pass = context;
+
+    if (instr->type == HLSL_IR_SWIZZLE)
+        return replace_instr(ctx, instr, fold_swizzle_chains, &pass->swizzles);
+
+    if (instr->type == HLSL_IR_IF && pass->fold_branches
+            && hlsl_array_reserve(ctx, (void **)&pass->branches, &pass->capacity,
+            pass->count + 1, sizeof(*pass->branches)))
+        pass->branches[pass->count++] = hlsl_ir_if(instr);
+    return false;
+}
+
+static bool fold_swizzles(struct hlsl_ctx *ctx, struct hlsl_block *block, bool fold_branches)
+{
+    struct swizzle_pass pass = {.fold_branches = fold_branches};
+    bool progress;
+    size_t i;
+
+    /* Finish composing chains before removing identity swizzles, including
+     * any emitted by the first pass. */
+    progress = hlsl_transform_ir(ctx, fold_and_collect_swizzles, block, &pass);
+    for (i = 0; i < pass.swizzles.count && !ctx->result; ++i)
+        progress |= replace_instr(ctx, pass.swizzles.nodes[i], fold_trivial_swizzles, NULL);
+    vkd3d_free(pass.swizzles.nodes);
+
+    /* Swizzle folding may expose constant conditions. Visit nested branches
+     * before their parents, which may discard an entire subtree. */
+    for (i = 0; i < pass.count && !ctx->result; ++i)
+        progress |= remove_trivial_conditional_branch(pass.branches[i]);
+    vkd3d_free(pass.branches);
+    return progress;
 }
 
 static bool is_conditional_block_simple(const struct hlsl_block *cond_block)
@@ -8046,8 +8129,9 @@ static void allocate_instr_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir_no
         instr->reg.id = ctx->ssa_count++;
     }
 
-    TRACE("Allocated anonymous expression @%u to %s.\n", instr->index,
-            debug_register(instr->reg, instr->data_type));
+    if (TRACE_ON())
+        TRACE("Allocated anonymous expression @%u to %s.\n", instr->index,
+                debug_register(instr->reg, instr->data_type));
 }
 
 static void allocate_variable_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir_var *var)
@@ -8079,8 +8163,9 @@ static void allocate_variable_temp_register(struct hlsl_ctx *ctx, struct hlsl_ir
 
             ctx->temp_count += reg->allocation_size;
 
-            TRACE("Allocated %s to %s.\n", var->name,
-                    debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
+            if (TRACE_ON())
+                TRACE("Allocated %s to %s.\n", var->name,
+                        debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
         }
     }
 }
@@ -10289,47 +10374,98 @@ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
     return NULL;
 }
 
-static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
+struct hlsl_expr_pass
 {
-    bool progress, any_progress = false;
+    enum hlsl_ir_node_type type;
+    PFN_replace_func func;
+};
 
+static bool run_expr_passes(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        const struct hlsl_expr_pass *passes, size_t pass_count, bool repeat)
+{
+    struct fold_list current = {0}, next = {0}, tmp;
+    bool progress, any_progress = false;
+    size_t i, j;
+
+    /* These passes only replace the current expression or swizzle. Walk the
+     * entire IR once, then keep candidates in traversal order. Newly emitted
+     * instructions must first be visited by the following pass. */
+    hlsl_transform_ir(ctx, collect_fold_node, block, &current);
     do
     {
-        progress = replace_ir(ctx, hlsl_fold_constant_exprs, block);
-        progress |= replace_ir(ctx, hlsl_fold_binary_exprs, block);
-        progress |= replace_ir(ctx, fold_unary_identities, block);
-        progress |= replace_ir(ctx, fold_conditional_identities, block);
-        progress |= replace_ir(ctx, hlsl_fold_constant_identities, block);
-        progress |= replace_ir(ctx, hlsl_fold_constant_swizzles, block);
+        progress = false;
+        for (i = 0; i < pass_count && !ctx->result; ++i)
+        {
+            struct fold_list *out = repeat || i + 1 < pass_count ? &next : NULL;
 
+            if (!passes[i].func)
+                continue;
+            next.count = 0;
+            for (j = 0; j < current.count && !ctx->result; ++j)
+            {
+                struct hlsl_ir_node *instr = current.nodes[j];
+
+                if (instr->type == passes[i].type)
+                    progress |= replace_instr(ctx, instr, passes[i].func, out);
+                else if (out)
+                    collect_fold_node(ctx, instr, out);
+            }
+            tmp = current;
+            current = next;
+            next = tmp;
+        }
         any_progress |= progress;
-    } while (progress);
+    } while (repeat && progress && !ctx->result);
 
+    vkd3d_free(current.nodes);
+    vkd3d_free(next.nodes);
     return any_progress;
 }
 
+static bool simplify_exprs(struct hlsl_ctx *ctx, struct hlsl_block *block)
+{
+    static const struct hlsl_expr_pass passes[] =
+    {
+        {HLSL_IR_EXPR,    hlsl_fold_constant_exprs},
+        {HLSL_IR_EXPR,    hlsl_fold_binary_exprs},
+        {HLSL_IR_EXPR,    fold_unary_identities},
+        {HLSL_IR_EXPR,    fold_conditional_identities},
+        {HLSL_IR_EXPR,    hlsl_fold_constant_identities},
+        {HLSL_IR_SWIZZLE, hlsl_fold_constant_swizzles},
+    };
+
+    return run_expr_passes(ctx, block, passes, ARRAY_SIZE(passes), true);
+}
+
+/* Return whether the caller needs to repeat folding. Only changes after
+ * the inner fixed point can expose more work for the next iteration. */
 static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
 {
-    bool progress, any_progress;
+    bool progress;
 
-    any_progress = replace_ir(ctx, fold_redundant_casts, body);
+    replace_ir(ctx, fold_redundant_casts, body);
     do
     {
         progress = simplify_exprs(ctx, body);
         progress |= hlsl_copy_propagation_execute(ctx, body);
-        progress |= replace_ir(ctx, fold_swizzle_chains, body);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, body);
-        progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, body, NULL);
-
-        any_progress |= progress;
+        progress |= fold_swizzles(ctx, body, true);
     } while (progress);
-    any_progress |= replace_ir(ctx, fold_redundant_casts, body);
 
-    return any_progress;
+    return replace_ir(ctx, fold_redundant_casts, body);
 }
 
 void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
 {
+    const struct hlsl_expr_pass lowering[] =
+    {
+        {HLSL_IR_EXPR, lower_narrowing_casts},
+        {HLSL_IR_EXPR, lower_int_dot},
+        {HLSL_IR_EXPR, hlsl_version_ge(ctx, 4, 0) ? lower_int_modulus_sm4 : NULL},
+        {HLSL_IR_EXPR, hlsl_version_ge(ctx, 4, 0) ? lower_int_division_sm4 : NULL},
+        {HLSL_IR_EXPR, lower_int_abs},
+        {HLSL_IR_EXPR, lower_casts_to_bool},
+        {HLSL_IR_EXPR, lower_float_modulus},
+    };
     bool progress;
 
     replace_ir(ctx, lower_complex_casts, body);
@@ -10339,16 +10475,7 @@ void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
     while (replace_ir(ctx, fold_redundant_casts, body));
     split_copies(ctx, body);
 
-    replace_ir(ctx, lower_narrowing_casts, body);
-    replace_ir(ctx, lower_int_dot, body);
-    if (hlsl_version_ge(ctx, 4, 0))
-    {
-        replace_ir(ctx, lower_int_modulus_sm4, body);
-        replace_ir(ctx, lower_int_division_sm4, body);
-    }
-    replace_ir(ctx, lower_int_abs, body);
-    replace_ir(ctx, lower_casts_to_bool, body);
-    replace_ir(ctx, lower_float_modulus, body);
+    run_expr_passes(ctx, body, lowering, ARRAY_SIZE(lowering), false);
 
     do
     {
@@ -15821,17 +15948,14 @@ static void loop_unrolling_simplify(struct hlsl_ctx *ctx, struct hlsl_block *blo
         state->stopped = false;
         for (size_t i = state->scope_count; scopes_depth < i; --i)
             copy_propagation_pop_scope(state);
-        if (!copy_propagation_push_scope(state, ctx))
-            return;
+        ++state->scope_count;
 
         progress = simplify_exprs(ctx, block);
 
         current_index = index_instructions(block, *index);
         progress |= copy_propagation_transform_block(ctx, block, state);
 
-        progress |= replace_ir(ctx, fold_swizzle_chains, block);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, block);
-        progress |= hlsl_transform_ir(ctx, remove_trivial_conditional_branches, block, NULL);
+        progress |= fold_swizzles(ctx, block, true);
     } while (progress);
 
     *index = current_index;
@@ -16022,7 +16146,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
     struct hlsl_block draft, tmp_dst, loop_body;
     struct hlsl_ir_var *broken, *continued;
     unsigned int max_iterations, i, index;
-    struct copy_propagation_state state;
+    struct copy_propagation_state state = {.scope_count = 1};
     struct hlsl_ir_if *target_if;
 
     hlsl_block_init(&draft);
@@ -16038,8 +16162,6 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
         goto fail;
 
     max_iterations = loop_unrolling_get_max_iterations(ctx, loop, unroll_limit);
-    if (!copy_propagation_state_init(&state, ctx))
-        goto fail;
 
     state.stop = &loop->node;
     index_instructions(block, 2);
@@ -16058,8 +16180,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
     state.stop = LIST_ENTRY(list_head(&tmp_dst.instrs), struct hlsl_ir_node, entry);
     hlsl_block_add_block(&draft, &tmp_dst);
 
-    if (!copy_propagation_push_scope(&state, ctx))
-        goto fail;
+    ++state.scope_count;
     loop_unrolling_simplify(ctx, &draft, &state, &index);
 
     /* As an optimization, we only remove jumps from the loop's body once. */
@@ -16069,8 +16190,7 @@ static bool loop_unrolling_unroll_loop(struct hlsl_ctx *ctx, struct hlsl_block *
 
     for (i = 0; i < max_iterations; ++i)
     {
-        if (!copy_propagation_push_scope(&state, ctx))
-            goto fail;
+        ++state.scope_count;
 
         loop_unrolling_generate_const_bool_store(ctx, continued, false, &tmp_dst, &loop->node.loc);
         hlsl_block_add_block(&target_if->then_block, &tmp_dst);
@@ -17031,8 +17151,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
         progress = vectorize_exprs(ctx, body);
         compute_liveness(ctx, body);
         progress |= hlsl_transform_ir(ctx, dce, body, NULL);
-        progress |= replace_ir(ctx, fold_swizzle_chains, body);
-        progress |= replace_ir(ctx, fold_trivial_swizzles, body);
+        progress |= fold_swizzles(ctx, body, false);
         progress |= vectorize_stores(ctx, body);
     } while (progress);
 

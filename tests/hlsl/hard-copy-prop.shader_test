@@ -1,3 +1,38 @@
+% Partial writes must fall back to the containing scope per component.
+% The sibling branch must not inherit writes from the first branch.
+[pixel shader]
+float2 cond;
+
+float4 main() : sv_target
+{
+    float4 v = float4(1, 2, 3, 4);
+    if (cond.x)
+    {
+        v.x = 5;
+        if (cond.y)
+        {
+            v.y = 6;
+            v.z = v.x + v.y;
+        }
+        else
+            v.w = v.x + v.y;
+    }
+    else
+        v.y = v.x + v.z;
+    return v;
+}
+
+[test]
+write cbv-0 (0) f32(1.0, 1.0)
+draw quad
+probe (0, 0) f32(5.0, 6.0, 11.0, 4.0)
+write cbv-0 (0) f32(1.0, 0.0)
+draw quad
+probe (0, 0) f32(5.0, 2.0, 3.0, 7.0)
+write cbv-0 (0) f32(0.0, 1.0)
+draw quad
+probe (0, 0) f32(1.0, 4.0, 3.0, 4.0)
+
 [pixel shader]
 float cond;
 
@@ -486,3 +521,56 @@ float4 main() : sv_target
     t2 = t;
     return t1.Sample(s, float2(0, 0)) + t2.Sample(s, float2(0, 0));
 }
+
+[require]
+shader model >= 4.0
+
+% Mix static and dynamic paths through the same array after folding
+% integer expressions into the constant components.
+[pixel shader]
+cbuffer args { uint i; float2 color; };
+
+float4 main() : sv_target
+{
+    float2 values[2];
+    values[0] = float2(17 % 5, 12 / 4);
+    values[1] = color.yx;
+    return float4(values[0].yx, values[i].xy);
+}
+
+[test]
+write cbv-0 (0) u32(0)
+write cbv-0 (1) f32(11.0, 13.0)
+draw quad
+probe (0, 0) f32(3.0, 2.0, 2.0, 3.0)
+write cbv-0 (0) u32(1)
+draw quad
+probe (0, 0) f32(3.0, 2.0, 13.0, 11.0)
+
+[require]
+shader model >= 4.0
+
+% The intervening indexed read must observe the first store, including
+% when the following stores can be combined into a vector write.
+[pixel shader]
+cbuffer args { uint i; float2 color; };
+
+float4 main() : sv_target
+{
+    float2 v = color.xx;
+    float old;
+    v.x = color.y;
+    old = v[i];
+    v.x = color.x;
+    v.y = color.x;
+    return float4(old, v, color.y);
+}
+
+[test]
+write cbv-0 (0) u32(0)
+write cbv-0 (1) f32(2.0, 7.0)
+draw quad
+probe (0, 0) f32(7.0, 2.0, 2.0, 7.0)
+write cbv-0 (0) u32(1)
+draw quad
+probe (0, 0) f32(2.0, 2.0, 2.0, 7.0)

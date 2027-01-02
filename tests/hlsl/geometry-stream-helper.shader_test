@@ -14,7 +14,7 @@ void emit_vertex(inout TriangleStream<vertex> stream, vertex v)
     stream.Append(v);
 }
 
-[maxvertexcount(3)]
+    [maxvertexcount(3)]
 void main(triangle vertex input[3], inout TriangleStream<vertex> stream)
 {
     emit_vertex(stream, input[0]);
